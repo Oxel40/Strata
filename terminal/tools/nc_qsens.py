@@ -108,7 +108,8 @@ def read_imatrix(path: str) -> dict[str, np.ndarray]:
 
 def cmd_sens(a) -> int:
     g = Ggml(a.ggml_lib)
-    types = a.types.split(",")
+    gtypes = {"up": (a.types_up or a.types).split(","), "down": (a.types_down or a.types).split(",")}
+    types = sorted(set(gtypes["up"]) | set(gtypes["down"]))
     for t in types:
         g.lib.ggml_quantize_init(GGML_TYPES[t])
     ref = R.NemoChonkRef(a.model, R.Num("fp32", True, False), log=lambda *x: None)
@@ -126,7 +127,7 @@ def cmd_sens(a) -> int:
     for b, blk in enumerate(c.blocks):
         if blk["ffn"] != "moe" or (want is not None and b not in want):
             continue
-        if all(f"{b}.{gr}.{t}" in res["groups"] for gr in ("up", "down") for t in types):
+        if all(f"{b}.{gr}.{t}" in res["groups"] for gr in ("up", "down") for t in gtypes[gr]):
             continue
         t0 = time.time()
         p = f"layers.{blk['ffn_sub']}"
@@ -144,15 +145,16 @@ def cmd_sens(a) -> int:
             if im_up is None or im_dn is None:
                 raise SystemExit(f"block {b}: no imatrix for ffn_up_exps / ffn_down_exps")
             acc = torch.zeros(n, c.latent)
-            accq = {(gr, t): torch.zeros(n, c.latent) for gr in ("up", "down") for t in types}
+            accq = {(gr, t): torch.zeros(n, c.latent) for gr in ("up", "down") for t in gtypes[gr]}
 
             def load(e):
                 w1 = R.dequant_mxfp4(ref.st.u8(f"{p}.experts.{e}.w1.weight"), ref.st.u8(f"{p}.experts.{e}.w1.weight_scale"))
                 w2 = R.dequant_mxfp4(ref.st.u8(f"{p}.experts.{e}.w2.weight"), ref.st.u8(f"{p}.experts.{e}.w2.weight_scale"))
                 w1n, w2n = w1.numpy(), w2.numpy()
                 q = {}
-                for t in types:
+                for t in gtypes["up"]:
                     q["up", t] = torch.from_numpy(g.roundtrip(t, w1n, im_up[e]))
+                for t in gtypes["down"]:
                     q["down", t] = torch.from_numpy(g.roundtrip(t, w2n, im_dn[e]))
                 return e, w1, w2, q
 
@@ -169,9 +171,10 @@ def cmd_sens(a) -> int:
                 wt = wts[rows, slot, None]
                 h = ref.relu2(x @ w1.T, routed=True)
                 acc.index_add_(0, rows, (h @ w2.T) * wt)
-                for t in types:
+                for t in gtypes["up"]:
                     hq = ref.relu2(x @ q["up", t].T, routed=True)
                     accq["up", t].index_add_(0, rows, (hq @ w2.T) * wt)
+                for t in gtypes["down"]:
                     accq["down", t].index_add_(0, rows, (h @ q["down", t].T) * wt)
 
             def routed(v):
@@ -185,7 +188,7 @@ def cmd_sens(a) -> int:
                 res["groups"][f"{b}.{gr}.{t}"] = {"block": b, "group": gr, "type": t, "mse": mse,
                                                   "rel": mse / r0_ms, "err": mse / stream_ms}
         out_path.write_text(json.dumps(res, indent=1))
-        msg = " ".join(f"{gr}/{t}={res['groups'][f'{b}.{gr}.{t}']['err']:.3e}" for gr in ("up", "down") for t in types)
+        msg = " ".join(f"{gr}/{t}={res['groups'][f'{b}.{gr}.{t}']['err']:.3e}" for gr in ("up", "down") for t in gtypes[gr])
         print(f"block {b}: {n} tokens, {len(experts)} experts, {time.time() - t0:.0f}s  {msg}", flush=True)
     return 0
 
@@ -193,12 +196,13 @@ def cmd_sens(a) -> int:
 def cmd_alloc(a) -> int:
     s = json.loads(pathlib.Path(a.sens).read_text())
     bpw = s["types"]
-    types = [t for t in (a.types.split(",") if a.types else bpw) if t in bpw]
+    allowed = set(a.types.split(",")) if a.types else set(bpw)
     groups = sorted({(v["block"], v["group"]) for v in s["groups"].values()})
-    for b, gr in groups:
-        for t in types:
-            if f"{b}.{gr}.{t}" not in s["groups"]:
-                raise SystemExit(f"no measurement for block {b} {gr} {t}")
+    gtypes = {g: [t for t in sorted(bpw) if t in allowed and f"{g[0]}.{g[1]}.{t}" in s["groups"]] for g in groups}
+    types = sorted({t for g in groups for t in gtypes[g]})
+    for g in groups:
+        if not gtypes[g]:
+            raise SystemExit(f"no measurement for block {g[0]} {g[1]}")
     # bits per 256 weights, integer
     unit = {t: round(bpw[t] * 256 / 8) for t in types}
     cap = int(a.bpw * 256 / 8 * len(groups) + 1e-9)
@@ -209,6 +213,8 @@ def cmd_alloc(a) -> int:
         nb = [INF] * (cap + 1)
         ch = [-1] * (cap + 1)
         for k, t in enumerate(types):
+            if t not in gtypes[(b, gr)]:
+                continue
             e, u = s["groups"][f"{b}.{gr}.{t}"]["err"], unit[t]
             for used in range(cap - u + 1):
                 if best[used] < INF and best[used] + e < nb[used + u]:
@@ -232,8 +238,11 @@ def cmd_alloc(a) -> int:
         u = [f"{b}.{gr}" for b, gr in groups if pick[(b, gr)] == t]
         print(f"{t:8s} {len(u):3d} groups: {' '.join(u)}")
     print(f"mean {mean_bpw:.4f} bpw (budget {a.bpw}), sum err {best[end]:.4e}")
-    for t in types:                                      # uniform choices near the budget, for comparison
-        print(f"  uniform {t}: {bpw[t]:.4f} bpw, sum err {sum(s['groups'][f'{b}.{gr}.{t}']['err'] for b, gr in groups):.4e}")
+    for gr in ("up", "down"):                            # one type for every block of a group, for comparison
+        for t in types:
+            gs = [g for g in groups if g[1] == gr]
+            if all(t in gtypes[g] for g in gs):
+                print(f"  all {gr} {t}: sum err {sum(s['groups'][f'{b}.{gr}.{t}']['err'] for b, _ in gs):.4e}")
     pathlib.Path(a.out).write_text(json.dumps(out, indent=1))
     if a.args:
         name = {"up": "ffn_up_exps", "down": "ffn_down_exps"}
@@ -253,7 +262,9 @@ def main() -> int:
     p.add_argument("--imatrix", required=True)
     p.add_argument("--ggml-lib", required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--types", default="iq2_s,iq3_xxs,iq3_s,mxfp4")
+    p.add_argument("--types", default="iq2_s,iq3_xxs,iq3_s,mxfp4", help="types for both groups")
+    p.add_argument("--types-up", default="", help="types for ffn_up_exps (default --types)")
+    p.add_argument("--types-down", default="", help="types for ffn_down_exps (default --types)")
     p.add_argument("--blocks", default="")
     p.add_argument("--threads", type=int, default=16)
     p = sub.add_parser("alloc")

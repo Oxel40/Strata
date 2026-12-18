@@ -95,6 +95,17 @@ class SafeTensors:
 _FP4 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
 
 
+def act_q8_1(x: torch.Tensor) -> torch.Tensor:
+    """BF16 round, then ggml's Q8_1 per 32 values along the last axis (d = amax/127, q = round(x/d)): how the engine
+    feeds activations to K-quant / i-quant expert kernels. --act-q8 models it for GGUF-quantized experts."""
+    x = x.to(torch.bfloat16).float()
+    shp = x.shape
+    b = x.reshape(-1, 32)
+    d = b.abs().amax(-1, keepdim=True) / 127.0
+    q = torch.where(d > 0, torch.round(b / torch.where(d > 0, d, torch.ones_like(d))), torch.zeros_like(b))
+    return (q * d).reshape(shp)
+
+
 def dequant_mxfp4(w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """(N, K/2) uint8 E2M1 pairs (low nibble = even column) + (N, K/32) E8M0 -> (N, K) fp32."""
     n, half = w.shape
@@ -254,6 +265,61 @@ def l2norm(x, eps=1e-6):
     return x * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) + eps)
 
 
+class GgufWeights:
+    """--weights-gguf: the quantized tensors of a GGUF made from this checkpoint (llama.cpp names), dequantized with
+    gguf-py, in place of the checkpoint's: the experts and every linear stored in a quantized type (Q8_0 qscale linears,
+    the K/i-quant experts). F32/F16/BF16 tensors are left to the checkpoint (the same values)."""
+
+    def __init__(self, path: str | pathlib.Path, cfg: "Config"):
+        here = pathlib.Path(__file__).resolve().parents[2] / "engine" / "third_party" / "strata-gguf-py"
+        sys.path.insert(0, str(here))
+        from gguf import GGUFReader, GGMLQuantizationType, quants
+        self.quants, self.Q = quants, GGMLQuantizationType
+        self.rd = GGUFReader(str(path))
+        plain = {GGMLQuantizationType.F32, GGMLQuantizationType.F16, GGMLQuantizationType.BF16}
+        by_name = {t.name: t for t in self.rd.tensors if t.tensor_type not in plain}
+        self.lin: dict[str, object] = {}        # checkpoint prefix (without .weight) -> tensor
+        self.exp: dict[tuple[str, str], object] = {}   # (layers.N, w1|w2) -> 3D expert tensor
+        for b, blk in enumerate(cfg.blocks):
+            ms, fs = f"layers.{blk['mixer_sub']}", f"layers.{blk['ffn_sub']}" if blk.get("ffn_sub") is not None else None
+            names = {f"blk.{b}.attn_q": f"{ms}.attention.wq", f"blk.{b}.attn_k": f"{ms}.attention.wk",
+                     f"blk.{b}.attn_v": f"{ms}.attention.wv", f"blk.{b}.attn_output": f"{ms}.attention.wo",
+                     f"blk.{b}.indexer.attn_q_b": f"{ms}.attention.indexer.wq_b"}
+            if fs is not None:
+                names.update({f"blk.{b}.ffn_up_shexp": f"{fs}.shared_experts.w1",
+                              f"blk.{b}.ffn_down_shexp": f"{fs}.shared_experts.w2",
+                              f"blk.{b}.ffn_up": f"{fs}.ffn.ffn.w1", f"blk.{b}.ffn_down": f"{fs}.ffn.ffn.w2"})
+                for g, w in (("ffn_up_exps", "w1"), ("ffn_down_exps", "w2")):
+                    t = by_name.pop(f"blk.{b}.{g}.weight", None)
+                    if t is not None:
+                        self.exp[(fs, w)] = t
+            for gn, cn in names.items():
+                t = by_name.pop(gn + ".weight", None)
+                if t is not None:
+                    self.lin[cn] = t
+        self.unmapped = sorted(by_name)
+
+    def _deq(self, data: np.ndarray, qtype) -> torch.Tensor:
+        return torch.from_numpy(np.ascontiguousarray(self.quants.dequantize(np.asarray(data), qtype), dtype=np.float32))
+
+    def linear(self, prefix: str) -> torch.Tensor | None:
+        """(out, in); GGUFReader pads the data's shape with leading 1s."""
+        t = self.lin.get(prefix)
+        if t is None:
+            return None
+        d = np.asarray(t.data)
+        return self._deq(d.reshape(d.shape[-2], d.shape[-1]), t.tensor_type)
+
+    def expert(self, layer: str, e: int, w: str) -> torch.Tensor | None:
+        """Expert e's (out, in) slice of a (n_expert, out, in) tensor."""
+        t = self.exp.get((layer, w))
+        if t is None:
+            return None
+        d = np.asarray(t.data)
+        d = d.reshape(-1, d.shape[-2], d.shape[-1])
+        return self._deq(d[e], t.tensor_type)
+
+
 class NemoChonkRef:
     def __init__(self, model_dir: str | pathlib.Path, num: Num, log=print):
         self.dir = pathlib.Path(model_dir)
@@ -263,6 +329,8 @@ class NemoChonkRef:
         self.log = log
         self.expert_loads = 0
         self.force: dict[int, dict[int, list[int]]] = {}   # --force-routing: block -> position -> expert ids
+        self.gguf: GgufWeights | None = None               # --weights-gguf
+        self.act_q8 = False                                # --act-q8
 
     def set_forced_routing(self, dump_dir: str | pathlib.Path | None) -> None:
         """Compute every MoE with the expert sets of another implementation's dump (its blk.<b>.topk_ids), so that
@@ -285,10 +353,11 @@ class NemoChonkRef:
 
     def linear(self, x: torch.Tensor, prefix: str) -> torch.Tensor:
         """x @ W.T for `prefix.weight`, with the qscale E4M3 round trip when `prefix.qscale_weight` exists."""
-        W = self.w(prefix + ".weight")
+        G = self.gguf.linear(prefix) if self.gguf is not None else None
+        W = G if G is not None else self.w(prefix + ".weight")
         qs = prefix + ".qscale_weight"
         quantized = qs in self.st
-        if quantized and self.num.qscale:
+        if quantized and self.num.qscale and G is None:   # a GGUF's quantized linear already holds the rounded values
             W = e4m3_roundtrip(W, self.w(qs))
         if quantized and self.num.act_mxfp8:
             x = mxfp8_act(x)
@@ -414,10 +483,19 @@ class NemoChonkRef:
         acc = torch.zeros(sc.shape[0], c.latent)
         for e in torch.unique(ids).tolist():
             rows, slot = (ids == e).nonzero(as_tuple=True)
-            w1 = dequant_mxfp4(self.st.u8(f"{p}.experts.{e}.w1.weight"), self.st.u8(f"{p}.experts.{e}.w1.weight_scale"))
-            w2 = dequant_mxfp4(self.st.u8(f"{p}.experts.{e}.w2.weight"), self.st.u8(f"{p}.experts.{e}.w2.weight_scale"))
+            w1 = self.gguf.expert(p, e, "w1") if self.gguf is not None else None
+            w2 = self.gguf.expert(p, e, "w2") if self.gguf is not None else None
+            if w1 is None:
+                w1 = dequant_mxfp4(self.st.u8(f"{p}.experts.{e}.w1.weight"), self.st.u8(f"{p}.experts.{e}.w1.weight_scale"))
+            if w2 is None:
+                w2 = dequant_mxfp4(self.st.u8(f"{p}.experts.{e}.w2.weight"), self.st.u8(f"{p}.experts.{e}.w2.weight_scale"))
             self.expert_loads += 1
-            h = self.relu2(self.num.r(latent[rows] @ w1.T), routed=True)
+            xin = latent[rows]
+            if self.act_q8 and self.gguf is not None and (p, "w1") in self.gguf.exp:
+                xin = act_q8_1(xin)
+            h = self.relu2(self.num.r(xin @ w1.T), routed=True)
+            if self.act_q8 and self.gguf is not None and (p, "w2") in self.gguf.exp:
+                h = act_q8_1(h)
             acc.index_add_(0, rows, self.num.r(h @ w2.T) * wts[rows, slot, None])
         routed = rms(self.num.r(acc), self.w(p + ".routed_expert_norm.weight"), c.eps)
         routed = self.linear(self.num.r(routed), p + ".routed_expert_up_proj")
@@ -557,6 +635,10 @@ def main(argv=None) -> int:
     ap.add_argument("--force-routing", metavar="DUMP",
                     help="use the expert sets of another dump (blk.<b>.topk_ids; with --prompts: one subfolder per prompt)")
     ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--act-q8", action="store_true", help="with --weights-gguf: BF16 + Q8_1 activations into the GGUF's "
+                    "quantized experts, as the engine's K/i-quant kernels do")
+    ap.add_argument("--weights-gguf", metavar="GGUF", help="take the quantized tensors (experts, Q8_0 linears) from this "
+                    "GGUF of the same checkpoint (CLAUDE.md rule 5: the reference on the engine's quantized weights)")
     ap.add_argument("--score-out", metavar="TSV", help="per prompt position: log-prob of the next token and the top 64, "
                     "as strata-nemochonk --score writes them (+ TSV.seg.json; one segment per prompt)")
     ap.add_argument("--quiet", action="store_true")
@@ -566,6 +648,12 @@ def main(argv=None) -> int:
     num = Num(a.rounding, qscale=not a.no_qscale, act_mxfp8=a.act_mxfp8)
     log = (lambda *_: None) if a.quiet else (lambda s: print(s, file=sys.stderr, flush=True))
     model = NemoChonkRef(a.model, num, log=log)
+    if a.weights_gguf:
+        model.gguf = GgufWeights(a.weights_gguf, model.cfg)
+        model.act_q8 = a.act_q8
+        log(f"[ref] {a.weights_gguf}: {len(model.gguf.lin)} linears, {len(model.gguf.exp)} expert tensors from the GGUF")
+        if model.gguf.unmapped:
+            raise SystemExit(f"quantized GGUF tensors with no checkpoint name: {model.gguf.unmapped[:8]}")
     if a.tokens:
         prompts = [{"name": "p0", "tokens": [int(t) for t in a.tokens.split(",")]}]
     else:
@@ -583,7 +671,7 @@ def main(argv=None) -> int:
         model.set_forced_routing(forced_dir)
         meta = {"impl": "nemochonk_ref", "model": str(a.model), "params_sha256_12": params_sha, "tokens": pr["tokens"],
                 "rounding": a.rounding, "qscale": not a.no_qscale, "act_mxfp8": a.act_mxfp8,
-                "forced_routing": str(forced_dir) if forced_dir else None}
+                "forced_routing": str(forced_dir) if forced_dir else None, "weights_gguf": a.weights_gguf, "act_q8": a.act_q8}
         t0 = time.time()
         last, gen = run_prompt(model, pr["tokens"], out, a.gen, a.tap_rows, meta,
                                score=(score_f, segs, pr["name"]) if score_f else None)
