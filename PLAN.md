@@ -244,7 +244,7 @@ finish before M4. Every milestone that changes numerics passes the CLAUDE.md lay
   implementations.
 
 **Result, 2026-12-18: done.** Machine: the 7800 XT box in CLAUDE.md (ROCm 10.2.0, `HIP_VISIBLE_DEVICES=0`), factory
-paused. Code: base `dae029a7e` plus the M1 commit. Dumps are under `strata-nano/dumps/`.
+paused. Code: `14f726d55` (M1 commit on `dae029a7e`). Dumps are under `strata-nano/dumps/`.
 
 *Checkpoint.* `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `734979ee6f2e51b194a223139ce58b00f7a6dde2` is in
 `strata-nano/official/`: 4 shards, 63.29 GB, 60,861 tensors. `hf cache verify` checked all 10 files in the repo, and they
