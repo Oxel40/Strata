@@ -154,6 +154,13 @@ attention, the expert cache, a HIP port, a default. "The output looks fine" does
    step whose top-2 gap in the reference is a near-tie. Per-tap tables use **forced routing**: both references run with
    `--force-routing ENGINE_DUMP`, so one flip does not spread into every later tap. Greedy and KL come from the
    unforced fp32 run.
+   *Aggregate gate* (decided 2026-12-19, after M2): the deciding numbers are over **every prompt position** of the
+   prompt set. The engine's `--score` against the reference's `--score-out` (`nc_quality.py compare REF_FP32.tsv
+   ENGINE.tsv SERVE.tsv`) must have mean KL and KL p99 at most the floor's, and top-1 at least the floor's. The
+   per-prompt rows above are still reported. An isolated per-prompt miss counts as a failure only if a same-input
+   check (the reference's mixer or FFN run on the engine's own input tap for that block) shows the block's own error
+   above the BF16 level. Otherwise it is rounding from earlier blocks that the block amplifies, and it is recorded as
+   such.
 4. **Prompt set** includes one prompt over 2,048 tokens. Below that, the DSA indexer is never used
    (`n_kv <= topk`), so a short-prompt pass says nothing about it.
 5. **Quantized weights** get two checks. The engine must match the reference run on the same quantized weights

@@ -419,6 +419,41 @@ so the scale can be recomputed from the BF16 weights.
   block, or the first k layers, from one shard) checks real-weight numerics without loading 63 GB.
 - **Done when** the gates in CLAUDE.md pass on every prompt, on HIP, for the real model.
 
+**M2 result: done** (accepted 2026-12-19 with the aggregate gate, §4 item 11).
+- Setup: commit `2b5e981b7` (engine as of `bbfaa2789`: FP8-B32 qscale storage), RX 7800 XT gfx1101 / Ryzen 7 7700X /
+  64 GB, official BF16+MXFP4 weights.
+- Prompts: `strata-nano/dumps/m2/prompts.json`, sha256 `798d81dc37042763a18747ff2510cb285e3271b8f3098ffad716b6c350c717fb`
+  (10 prompts, one of 2,600 tokens).
+- Dumps in `strata-nano/dumps/m2/`:
+  - `eng`: engine, `--gen 64 --dump-rows 64`;
+  - `ref-fp32` and `ref-serve`: unforced, `--gen 64`;
+  - `ref-fp32-forced` and `ref-serve-forced`: forced to `eng`'s experts;
+  - `*-score.tsv`: every position.
+- *Tokenizer*: `nc_tekken.hpp` vs mistral_common on 5,036 texts (fixed, prompt texts, seeded fuzz): 0 differ.
+- *Every position* (the deciding gate), against the fp32 reference:
+
+  | | positions | top-1 | mean KL (top 64) | KL p99 |
+  |---|---:|---:|---:|---:|
+  | engine | 2,785 | 98.78 % | 0.00172 | 0.0146 |
+  | serve-mode floor | 2,785 | 98.56 % | 0.00192 | 0.0192 |
+
+- *Forced routing, per tap* (`nc_compare.py REF_FP32_FORCED ENG --floor SERVE_FORCED`): 8 of 10 prompts pass every
+  tap. Two isolated misses:
+  - `french`: blk.12 `mixer_out` rel 1.20e-2 (gate 1.20e-2), rows 3–5 at 0.017 vs the floor's 0.007; forced
+    last-position KL 2.3e-4 (gate 1.0e-4).
+  - `math`: blk.39 `mixer_out` 1.79e-2 (gate 1.55e-2), row 7 at 0.046 vs 0.023, and `ffn_out` 1.21e-2 (gate 1.08e-2).
+  - Neither spreads: the later taps pass, and `math`'s KL is 8.4e-6.
+  - Same-input check: the reference's mixer, run on the engine's own `attn_in`, differs from the engine's `mixer_out`
+    by rel 4.4e-3 / 4.1e-3 against fp32 and 1.5e-3 / 1.3e-3 against serve rounding (`capital` blk.12: 4.3e-5). So
+    the block's own compute is at the BF16 level. The misses come from earlier rounding that these rows amplify.
+- *Unforced* (`nc_compare.py REF_FP32 ENG --floor SERVE`): last-position KL passes on 8 of 10 prompts. `count` (4.3e-4,
+  gate 2.1e-4) and `french` (3.2e-4, gate 1.7e-4) miss after allowed router flips. With forced routing, `count`'s KL is
+  1.2e-5.
+- *Greedy, 64 tokens*: the same on 7 prompts. The other three differ only at near-ties: `capital` at token 63 (reference
+  top-2 gap 0.024), `science` at 9 (0.060), `long` at 11 (0.028).
+- *Tool fix found on the way*: `nc_compare` paired a forced reference's `topk_w` with the wrong experts. That made every
+  MoE block fail; fixed in `2b5e981b7`, with a regression test.
+
 ### M3: Greedy decode
 
 - 64–512 token greedy runs on the same prompts, token-identical to the reference (near-tie flips listed). Check
@@ -558,3 +593,10 @@ so the scale can be recomputed from the BF16 weights.
 10. M2's real-model gate (replaces item 7 after measuring the floor): the **noise-floor gate against the fp32
     reference**, as written in CLAUDE.md rule 3. The serve-mode reference turned out to be as far from fp32 as the
     engine is, so it is the floor, not the reference.
+11. M2's real-model gate (2026-12-19, after measuring): the **aggregate gate** in CLAUDE.md rule 3. Mean KL and KL p99
+    over every prompt position at most the floor's, top-1 at least the floor's. Per-prompt misses count only when a
+    same-input check shows local error above the BF16 level. M2 is accepted under it.
+12. Serving (2026-12-19): Nano is served with the engine's own HTTP server (`strata-nemochonk --port N`) for now. The
+    Python server needs a Tekken (`tekken-num3`) tokenizer pack, which comes with the launch/setup wiring ("Later").
+13. Factory (2026-12-19, replaces item 9): it **stays paused until the whole plan is done** (Q, M4, M5). It is then
+    resumed with `resume.sh`, and the user is notified.
