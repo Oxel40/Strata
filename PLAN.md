@@ -429,6 +429,36 @@ so the scale can be recomputed from the BF16 weights.
 - **Testable without the full model:** greedy decode on the tiny model, compared with llama.cpp; the serve and
   parser tests (Python, no GPU).
 
+**M3 results so far** (2026-12-18, commit `ef975f89f` + `terminal/tools/nc_serve_check.py`, RX 7800 XT / 7700X /
+64 GB, official BF16+MXFP4 weights, `--expert-profile off`; prompts `dumps/m2/prompts.json` sha256 `798d81dc…`):
+
+- *Engine HTTP server* (`--port 8091 --host 127.0.0.1 --ctx 16384`): `/health`, `/v1/models`, and
+  `/v1/chat/completions` work. Checked:
+  - Plain chat with `reasoning_effort: low`: `reasoning_content` and `content` split correctly, `finish_reason: stop`.
+  - A one-tool request: `finish_reason: tool_calls`, `get_weather` / `{"city": "Stockholm"}`.
+  - The tool-result turn: the answer uses the result.
+  - `reasoning_effort: none`: no reasoning field.
+  - Streaming: 159 chunks, then `[DONE]`; same text as non-streamed.
+- *`--serve` line protocol* (`tools/nc_serve_check.py`, greedy, 64 tokens). The requests are `capital`, `capital`,
+  `toolcall`, `capital`, `code`, `toolcall`, so prefix reuse and switching prompts are exercised.
+  - With `--promote 0`: every repeat gives the same tokens, and every first answer equals the fresh `--ids` run's
+    greedy tokens. The tool call decodes to `[THINK]…[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Stockholm"}</s>`
+    with valid JSON. PASS.
+  - With the default `--promote 3`: `capital` changes on a repeat after another prompt, and its first answer differs
+    from the `--ids` run. `toolcall` and `code` stay the same. Cause: dynamic promotion moves experts between the CPU
+    and GPU kernels, and those round differently. On the tiny model, all experts in VRAM vs all on the CPU differ by
+    rel 5e-7 (blk.1) and 5e-5 (blk.2) in `routed_out`; last-position logits are identical, and so is greedy. On the
+    real model this flips near-ties: the reference's `capital` has top-2 gaps of 0.09 and 0.024 at tokens 61 and 63.
+    So placement does change logits slightly, which M4's "placement must not change logits" rule forbids. Open for M4.
+- *Python parser tests*: `terminal/tests/test_setup_nemochonk.py`, 23 passed (dialect, `[THINK]`,
+  `[TOOL_CALLS]`/`[ARGS]`, malformed args, `render_v15_prompt` vs `nc_tekken.hpp`). #10138's review point about
+  `[CALLS]` is fixed in the merged dialect (both tags are parsed).
+- *Python server* (`serve/server.py --engine strata`) with Nano does **not start**. It needs a tokenizer pack
+  (`vocab.json`, `merges.txt`, `token_type.json`). `_ensure_shape_tokenizer` builds one only for Hy4, Inkling and Ling.
+  `strata_tokenizer.py` also has no split rule for Tekken: the GGUF says `tokenizer.ggml.pre = tekken-num3`
+  (llama.cpp: numbers in right-aligned groups of 3, `ignore_merges`). This belongs to setup/launch wiring ("Later").
+  Until then, the engine's own HTTP server is the way to serve Nano.
+
 ### Q: GSQ-RCO-style expert quant (parallel, gates M4)
 
 - Q1 **Calibration.** Run the reference/engine on a calibration text set. Collect per-expert input activations
@@ -443,6 +473,38 @@ so the scale can be recomputed from the BF16 weights.
 - **Testable without the full model:** the quantizer and its round trip (quantize, write GGUF, the engine's dequant
   equals gguf-py's) on the tiny model and on single real expert tensors; the allocation code on synthetic
   sensitivities.
+
+**Q so far** (2026-12-18, commit `ef975f89f`, same machine):
+
+- *Yardstick* (`tools/nc_quality.py`, `strata-nemochonk --score`). The quality set is `data/quant_quality/v1` (5
+  segments) re-tokenized with Tekken, BOS + 1,000 tokens each: `strata-nano/quality/set.nc.ids.json`, sha256
+  `b2c70b79…`. The reference run is the official BF16+MXFP4 weights (`quality/official-bf16mxfp4.tsv`). Scoring
+  matches the fp32 reference on the tiny model (top-64 log-probs within 7.5e-3, same argmax).
+- *Baseline*: the M1 fit-test GGUF (3.29 bpw: w1 Q3_K, w2 Q3_K/Q2_K, no imatrix): **top-1 90.33 %, mean KL 0.0589,
+  KL p99 0.568, PPL 3.641 vs 3.537** (+2.9 %). Per segment: code 94.7 % / 0.045, docs 84.6 % / 0.074, English 84.0 % /
+  0.094, multilingual 92.7 % / 0.044, agent 95.7 % / 0.037.
+- *Calibration text* (`tools/nc_calib_text.py`):
+  - Sources: bartowski's public `calibration_datav3.txt` (sha256 `200e109b…`) plus repo code and docs, a third of them
+    in v15 chat form. Files that overlap the quality set are skipped.
+  - Every 10th piece is held out: imatrix text 80,072 tokens (`calib/calib.txt`, sha256 `ae86596a…`); held-out
+    11,572 tokens (`calib/heldout.txt`, sha256 `3d4bfeae…`), of which the first 8,192 are used for sensitivity.
+- **Finding: i-quants are biased on the down projection.** On these MXFP4-derived weights, the rounding error of IQ2_XS,
+  IQ2_S, IQ3_XXS and IQ3_S has a per-row mean of 0.05–0.15 of its RMS. The w2 input (ReLU²) is never negative, so that
+  bias adds up over the 4,096 columns instead of cancelling.
+  - Real experts (blocks 3, 20, 37; experts 5 and 300; synthetic input x ~ N(0,1)²; output error / weight error):
+    | Type | Block 3 | Blocks 20/37 |
+    |---|---|---|
+    | IQ3_S | 1.9–2.5 / 0.031 | 0.21–0.42 / 0.021 |
+    | IQ3_XXS | 0.87–1.15 / 0.043 | |
+    | IQ2_S | 8.6–11 / 0.11 | |
+    | Q3_K | 0.009–0.019 / 0.022 | |
+    | Q2_K | 0.03–0.05 / 0.08 | |
+  - On w1 (signed input), every type's output error equals its weight error.
+  - So K-quants (or MXFP4) for `ffn_down_exps`, and i-quants only for `ffn_up_exps`. How large the effect is on real
+    activations is measured by the sensitivity run (`tools/nc_qsens.py`, real inputs).
+  - Unconfirmed: GGUFs that use i-quants for `ffn_down_exps` may lose quality this way.
+- *MXFP4 kept as is*: ggml re-quantizes MXFP4 values exactly (0 of 49,152 values differ). MXFP4 is therefore a
+  4.25 bpw candidate with zero error, and it beats IQ4_XS.
 
 ### M4: Expert placement by routing profile
 

@@ -199,21 +199,48 @@ def compare_one(ref: TapDump, test: TapDump, a, floor: TapDump | None = None) ->
             lines.append(f"{name:28s} {len(rows):5d} {'':>10s} {'':>10s} {'':>10s}  {status}")
         elif name.endswith(".topk_w"):
             idn = name.replace(".topk_w", ".topk_ids")
-            ids_r, ids_t = get(ref, idn), get(test, idn)
-            rr2, tr2 = rows_of(ref, idn), rows_of(test, idn)
-            pa, pb = [], []
+            ids_t = get(test, idn)
+            tr2 = rows_of(test, idn)
+
+            def weights(d, vals, vrows):
+                """{pos: {expert: weight}} of dump d. A forced-routing reference computed its weights for the test's
+                expert ids, in the test's order (its own topk_ids tap is its unforced choice)."""
+                if d is None or vals is None:
+                    return {}
+                forced_d = bool(d.meta.get("forced_routing"))
+                ids_d, rows_d = (ids_t, tr2) if forced_d else (get(d, idn), rows_of(d, idn))
+                if ids_d is None:
+                    return {}
+                return {p: dict(zip(ids_d[rows_d.index(p)].tolist(), vals[vrows.index(p)].tolist()))
+                        for p in rows if p in rows_d and p in vrows}
+
+            wr_all = weights(ref, rv, rr)
+            fv = get(floor, name) if floor is not None else None
+            wf_all = weights(floor, fv, rows_of(floor, name) if fv is not None else [])
+            pa, pb, pf = [], [], []
             for p in rows:
-                xr, xt = ids_r[rr2.index(p)], ids_t[tr2.index(p)]
-                if set(xr.tolist()) != set(xt.tolist()):
+                xt = ids_t[tr2.index(p)]
+                wr = wr_all.get(p, {})
+                if set(wr) != set(xt.tolist()):
                     continue
-                wr = dict(zip(xr.tolist(), rv[rr.index(p)].tolist()))
                 wt = dict(zip(xt.tolist(), tv[tr.index(p)].tolist()))
+                wf = wf_all.get(p)
                 for e in wr:
                     pa.append(wr[e])
                     pb.append(wt[e])
+                    if wf is not None and pf is not None and e in wf:
+                        pf.append(wf[e])
+                    else:
+                        pf = None
             cos, rel, mx = float_stats(np.array(pa), np.array(pb)) if pa else (1.0, 0.0, 0.0)
-            ok = cos >= a.cos and rel <= a.rel
-            lines.append(f"{name:28s} {len(rows):5d} {cos:10.7f} {rel:10.2e} {mx:10.2e}  {'ok' if ok else 'FAIL'}")
+            cos_gate, rel_gate, floor_note = a.cos, a.rel, ""
+            if pf and len(pf) == len(pa):
+                fcos, frel, _ = float_stats(np.array(pa), np.array(pf))
+                rel_gate = max(a.rel, F * frel)
+                cos_gate = min(a.cos, 1.0 - F * F * (1.0 - fcos))
+                floor_note = f"  ({frel:.2e} / {rel_gate:.2e})"
+            ok = cos >= cos_gate and rel <= rel_gate
+            lines.append(f"{name:28s} {len(rows):5d} {cos:10.7f} {rel:10.2e} {mx:10.2e}  {'ok' if ok else 'FAIL'}{floor_note}")
         else:
             skipped = 0
             kept_rows = list(rows)

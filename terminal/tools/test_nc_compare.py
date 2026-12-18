@@ -181,6 +181,16 @@ class NcCompareFloor(unittest.TestCase):
         self.assertNotIn("skipped", row)
         self.assertIn(" 2 ", row)
 
+    def test_forced_topk_w_is_paired_with_the_test_ids(self):
+        # A forced reference's topk_w follow the test's ids (order 2, 0, 1); its own topk_ids tap is sorted (0, 1, 2).
+        for side in ("ref", "test"):
+            tw = TapWriter(self.d / side, meta={"forced_routing": "test"} if side == "ref" else {})
+            tw.put("blk.0.topk_ids", np.array([[0, 1, 2]] if side == "ref" else [[2, 0, 1]], np.int32))
+            tw.put("blk.0.topk_w", np.array([[0.5, 0.3, 0.2]], np.float32))
+            tw.close()
+        ok, lines = nc_compare.compare_one(TapDump(self.d / "ref"), TapDump(self.d / "test"), Args())
+        self.assertTrue(ok, "\n".join(lines))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -483,7 +483,27 @@ class NemoChonkRef:
 # ----------------------------------------------------------------------------------------------- CLI
 
 
-def run_prompt(model: NemoChonkRef, tokens: list[int], out: pathlib.Path | None, gen: int, tap_rows: str, meta: dict):
+SCORE_TOPK = 64
+
+
+def score_rows(logits: torch.Tensor, tokens: list[int], first_line: int, f) -> int:
+    """Per prompt position p < T-1: the next token's log-probability and the 64 most likely tokens, in
+    terminal/tools/quant_quality.py's RUN.tsv format (what strata-nemochonk --score writes). Returns the line count."""
+    lp = torch.log_softmax(logits.double(), dim=-1)
+    n = 0
+    for pos in range(len(tokens) - 1):
+        row, tgt = lp[pos], tokens[pos + 1]
+        top = torch.topk(row, SCORE_TOPK)
+        am = int(top.indices[0])
+        f.write(f"{pos}\t{tgt}\t{float(row[tgt]):.6f}\t{am}\t{float(top.values[0]):.6f}\t{int(am == tgt)}\t"
+                f"{float(row[2]):.6f}\t{float(row[tgt]):.6f}\t" +
+                "\t".join(f"{int(i)}:{float(v):.6f}" for i, v in zip(top.indices, top.values)) + "\n")
+        n += 1
+    return n
+
+
+def run_prompt(model: NemoChonkRef, tokens: list[int], out: pathlib.Path | None, gen: int, tap_rows: str, meta: dict,
+               score=None):
     T = len(tokens)
     if tap_rows == "all":
         rows = None
@@ -493,6 +513,10 @@ def run_prompt(model: NemoChonkRef, tokens: list[int], out: pathlib.Path | None,
     tw = TapWriter(out, rows=rows, meta=meta) if out is not None else None
     st = State()
     logits = model.forward(tokens, st, tw)
+    if score is not None:
+        f, segs, name = score
+        first = segs[-1]["end_line"] if segs else 0
+        segs.append({"name": name, "first_line": first, "end_line": first + score_rows(logits, tokens, first, f)})
     if tw is not None:
         tw.put("logits", logits[-1:].numpy(), [T - 1], rows=[T - 1])
     generated, gaps = [], []
@@ -533,6 +557,8 @@ def main(argv=None) -> int:
     ap.add_argument("--force-routing", metavar="DUMP",
                     help="use the expert sets of another dump (blk.<b>.topk_ids; with --prompts: one subfolder per prompt)")
     ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--score-out", metavar="TSV", help="per prompt position: log-prob of the next token and the top 64, "
+                    "as strata-nemochonk --score writes them (+ TSV.seg.json; one segment per prompt)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
     if a.threads:
@@ -545,6 +571,8 @@ def main(argv=None) -> int:
     else:
         prompts = json.loads(pathlib.Path(a.prompts).read_text())
     params_sha = hashlib.sha256((pathlib.Path(a.model) / "params.json").read_bytes()).hexdigest()[:12]
+    score_f = open(a.score_out, "w") if a.score_out else None
+    segs: list[dict] = []
     for pr in prompts:
         out = None
         if a.out:
@@ -557,7 +585,11 @@ def main(argv=None) -> int:
                 "rounding": a.rounding, "qscale": not a.no_qscale, "act_mxfp8": a.act_mxfp8,
                 "forced_routing": str(forced_dir) if forced_dir else None}
         t0 = time.time()
-        last, gen = run_prompt(model, pr["tokens"], out, a.gen, a.tap_rows, meta)
+        last, gen = run_prompt(model, pr["tokens"], out, a.gen, a.tap_rows, meta,
+                               score=(score_f, segs, pr["name"]) if score_f else None)
+        if score_f:
+            score_f.flush()
+            pathlib.Path(a.score_out + ".seg.json").write_text(json.dumps({"segments": segs}))
         top = torch.topk(last, 5)
         print(json.dumps({"name": pr["name"], "n_tokens": len(pr["tokens"]), "top5": top.indices.tolist(),
                           "top5_logits": [round(v, 4) for v in top.values.tolist()], "greedy": gen,
