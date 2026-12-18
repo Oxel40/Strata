@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -614,6 +615,8 @@ struct NcEngine::Impl {
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
     NcTapDump taps;  // --dump-taps: nc-taps-1 parity dump of the first prefill (see nc_taps.hpp)
+    std::function<void(int, const float*)> score_sink;   // --score: per-position prefill logits
+    std::vector<float> score_buf;
 
     // --tensor-table: where each checkpoint tensor went at load ("VRAM", "RAM", "VRAM+RAM") and how many bytes it
     // takes there. Only the Safetensors loader records; write_tensor_table() lists unrecorded tensors as unused.
@@ -4275,6 +4278,10 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     return best->pos;
 }
 
+void NcEngine::set_score_sink(std::function<void(int pos, const float* logits)> sink) {
+    impl_->score_sink = std::move(sink);
+}
+
 void NcEngine::dump_tap_f32(const std::string& name, const float* data, const std::vector<int64_t>& shape, int first_pos) {
     if (impl_ && impl_->taps.active()) impl_->taps.put_f32(name, data, shape, first_pos);
 }
@@ -4418,6 +4425,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     if (do_dump) {
         if (!impl_->taps.active()) impl_->taps.open(opts_.dump_taps_dir, "{\"impl\": \"strata-nemochonk\"}");
         impl_->taps.set_keep_from(opts_.dump_rows > 0 ? cur_pos_ + T - opts_.dump_rows : 0);
+        impl_->taps.set_only(opts_.dump_only);
     }
     int done = 0;
     while (done < T) {
@@ -4597,6 +4605,20 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     impl_->run_mtp_batch(gl, cfg_, token_ids + done + 1, gl.d_final_h,
                                          mtp_batch, nullptr, opts_.shortcut_overlap, 0, stats_);
                 }
+            }
+        }
+
+        if (impl_->score_sink) {          // --score: the output head over every row of the chunk, 6 rows at a time
+            const int V = cfg_.vocab_size;
+            impl_->score_buf.resize((size_t)6 * V);
+            for (int r = 0; r < chunk; r += 6) {
+                const int m = std::min(6, chunk - r);
+                nc_linear_f32(gl.cublas, gl.d_final_h + (size_t)r * H, gl.output_w, gl.d_logits, m, gl.d_fp8_deq,
+                              gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+                NC_CUDA_CHECK(cudaMemcpyAsync(impl_->score_buf.data(), gl.d_logits, (size_t)m * V * sizeof(float),
+                                              cudaMemcpyDeviceToHost, gl.stream));
+                NC_CUDA_CHECK(cudaStreamSynchronize(gl.stream));
+                for (int i = 0; i < m; ++i) impl_->score_sink(cur_pos_ - chunk + r + i, impl_->score_buf.data() + (size_t)i * V);
             }
         }
 

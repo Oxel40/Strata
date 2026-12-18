@@ -31,6 +31,26 @@ public:
     // (prefill chunks), and otherwise replaces it.
     void set_keep_from(int pos) { keep_from_ = pos; }
     int keep_from() const { return keep_from_; }
+    // --dump-only a,b: write only taps whose name is one of these or ends in ".<one of these>" (empty = all)
+    void set_only(const std::string& csv) {
+        only_.clear();
+        size_t i = 0;
+        while (i <= csv.size()) {
+            size_t j = csv.find(',', i);
+            if (j == std::string::npos) j = csv.size();
+            if (j > i) only_.push_back(csv.substr(i, j - i));
+            i = j + 1;
+        }
+    }
+    bool wanted(const std::string& name) const {
+        if (only_.empty()) return true;
+        for (const auto& o : only_) {
+            if (name == o) return true;
+            if (name.size() > o.size() + 1 && name.compare(name.size() - o.size(), o.size(), o) == 0 &&
+                name[name.size() - o.size() - 1] == '.') return true;
+        }
+        return false;
+    }
 
     void put_f32(const std::string& name, const float* data, const std::vector<int64_t>& shape, int first_pos) {
         write(name, "f32", data, sizeof(float), shape, first_pos);
@@ -48,7 +68,7 @@ private:
 
     void write(const std::string& name, const char* dtype, const void* data, size_t elem,
                std::vector<int64_t> shape, int first_pos) {
-        if (!active() || shape.empty()) return;
+        if (!active() || shape.empty() || !wanted(name)) return;
         size_t row = 1;
         for (size_t i = 1; i < shape.size(); ++i) row *= (size_t)shape[i];
         int64_t r0 = 0;
@@ -95,6 +115,7 @@ private:
     std::string dir_;
     std::string meta_;
     int keep_from_ = 0;
+    std::vector<std::string> only_;
     std::map<std::string, Entry> entries_;
 };
 

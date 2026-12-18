@@ -144,7 +144,10 @@ void print_usage() {
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Write the parity taps of the first prefill (nc-taps-1; terminal/tools/nc_compare.py)\n"
         "  --dump-rows N          With --dump-taps: keep only the last N prompt positions (all prefill chunks are tapped)\n"
+        "  --dump-only a,b        With --dump-taps: write only these taps (a name, or a per-block suffix: moe_in,topk_ids)\n"
         "  --tensor-table FILE    Write a TSV of every checkpoint tensor and where it was loaded (VRAM / RAM)\n"
+        "  --score IN OUT         Teacher-forced scoring: IN lines 'name<TAB>id,id,...'; OUT gets per position the target's\n"
+        "                         log-prob, the argmax and the 64 most likely tokens (quant_quality.py's format) + OUT.seg.json\n"
         "  --tokenize IN OUT      Tokenize hex-encoded texts (one per line in IN) to ids in OUT, then exit (needs only tekken.json)\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -521,9 +524,70 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 }  // namespace
 
+// --score IN OUT: per position of each segment, the next token's log-probability and the 64 most likely tokens, in
+// terminal/tools/quant_quality.py's RUN.tsv format (pos, target, logp(target), argmax, logp(argmax), argmax==target,
+// logp(EOS), logp(target), 64 x id:logp; natural log), so `quant_quality.py compare REF.tsv RUN.tsv` scores a run.
+static int run_score(NcEngine& eng, const std::string& in_path, const std::string& out_path) {
+    std::ifstream in(in_path);
+    std::ofstream out(out_path);
+    if (!in || !out) { std::fprintf(stderr, "ERROR: --score cannot open %s or %s\n", in_path.c_str(), out_path.c_str()); return 1; }
+    const int V = eng.config().vocab_size;
+    constexpr int TOPK = 64;
+    constexpr int EOS = 2;
+    std::string segjson = "{\"segments\": [";
+    size_t line_no = 0;
+    std::vector<int> idx((size_t)V);
+    int nseg = 0;
+    for (std::string line; std::getline(in, line);) {
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos) continue;
+        const std::string name = line.substr(0, tab);
+        std::vector<int> ids;
+        std::stringstream ss(line.substr(tab + 1));
+        for (std::string t; std::getline(ss, t, ',');) if (!t.empty()) ids.push_back(std::stoi(t));
+        if (ids.size() < 2) continue;
+        const size_t first = line_no;
+        eng.reset_state();
+        eng.set_score_sink([&](int pos, const float* lg) {
+            if (pos + 1 >= (int)ids.size()) return;
+            double mx = lg[0];
+            int am = 0;
+            for (int v = 1; v < V; ++v) if (lg[v] > mx) { mx = lg[v]; am = v; }
+            double se = 0.0;
+            for (int v = 0; v < V; ++v) se += std::exp((double)lg[v] - mx);
+            const double lse = mx + std::log(se);
+            const int tgt = ids[(size_t)pos + 1];
+            std::iota(idx.begin(), idx.end(), 0);
+            std::partial_sort(idx.begin(), idx.begin() + TOPK, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+            char buf[64];
+            std::snprintf(buf, sizeof buf, "%d\t%d\t%.6f\t%d\t%.6f\t%d\t%.6f\t%.6f", pos, tgt, lg[tgt] - lse, am,
+                          mx - lse, (int)(am == tgt), lg[EOS] - lse, lg[tgt] - lse);
+            out << buf;
+            for (int k = 0; k < TOPK; ++k) {
+                std::snprintf(buf, sizeof buf, "\t%d:%.6f", idx[(size_t)k], lg[idx[(size_t)k]] - lse);
+                out << buf;
+            }
+            out << "\n";
+            ++line_no;
+        });
+        std::string err;
+        int greedy = -1;
+        const bool ok = eng.forward_tokens(ids.data(), (int)ids.size(), false, nullptr, &greedy, err);
+        eng.set_score_sink(nullptr);
+        if (!ok) { std::fprintf(stderr, "ERROR: --score %s: %s\n", name.c_str(), err.c_str()); return 1; }
+        segjson += std::string(nseg ? ", " : "") + "{\"name\": \"" + name + "\", \"first_line\": " + std::to_string(first) +
+                   ", \"end_line\": " + std::to_string(line_no) + "}";
+        ++nseg;
+        std::fprintf(stderr, "[nc] scored %s: %zu tokens\n", name.c_str(), ids.size());
+    }
+    segjson += "]}\n";
+    std::ofstream(out_path + ".seg.json") << segjson;
+    return 0;
+}
+
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path, tokenize_in, tokenize_out;
+    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path, tokenize_in, tokenize_out, score_in, score_out;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -605,7 +669,9 @@ int main(int argc, char** argv) {
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--tensor-table") opts.tensor_table_path = nx();
         else if (a == "--dump-rows") opts.dump_rows = std::atoi(nx().c_str());
+        else if (a == "--dump-only") opts.dump_only = nx();
         else if (a == "--tokenize") { tokenize_in = nx(); tokenize_out = nx(); }
+        else if (a == "--score") { score_in = nx(); score_out = nx(); }
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
@@ -662,6 +728,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
     }
+    if (!score_in.empty()) return run_score(eng, score_in, score_out);
 
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {

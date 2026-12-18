@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""NemoChonk expert-quant sensitivity and allocation (PLAN.md Q2/Q3, GSQ-RCO-style; not ISTA-DASLab's tools).
+
+    python tools/nc_qsens.py sens --model OFFICIAL --taps ENGINE_DUMP --imatrix IMATRIX.gguf --ggml-lib libggml-base.so
+                                   --out sens.json [--types iq2_s,iq3_xxs,iq3_s,mxfp4] [--blocks 3,4] [--threads 16]
+                                   [--stream-taps DUMP]
+        For every MoE block and each group (up = w1 for all 512 experts, down = w2) and each type: quantize only that
+        group with ggml's quantizer (the same ggml_quantize_chunk and imatrix slice per expert that llama-quantize
+        uses), run the block's routed experts on the engine's own inputs (ENGINE_DUMP: --dump-taps with
+        --dump-only moe_in,topk_ids,topk_w; the streams taps may come from a shorter --stream-taps dump), and record the error of the routed output (after
+        routed_expert_norm and routed_expert_up_proj) against the exact MXFP4 experts. `err` = mean squared error
+        over the mean square of that block's residual streams (the scale later blocks read it at).
+    python tools/nc_qsens.py alloc --sens sens.json --bpw 3.3 --out types.json [--args quant-args.sh]
+        Exact knapsack: one type per group, total expert bits <= bpw, minimising the sum of `err`. Every group has
+        the same size (512 x 4096 x 768), so the budget is the mean bits per weight over the groups. --args writes the
+        llama-quantize --tensor-type lines for the choice (first matching pattern wins).
+
+Additive error over groups is an assumption; the end-to-end check is tools/nc_quality.py.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import ctypes
+import json
+import pathlib
+import sys
+import time
+
+import numpy as np
+import torch
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "ref"))
+import nemochonk_ref as R  # noqa: E402
+from nc_taps import TapDump  # noqa: E402
+
+GGML_TYPES = {"q2_k": 10, "q3_k": 11, "q4_k": 12, "iq2_xs": 17, "iq3_xxs": 18, "iq3_s": 21, "iq2_s": 22, "iq4_xs": 23,
+              "mxfp4": 39}
+
+
+class TypeTraits(ctypes.Structure):
+    _fields_ = [("type_name", ctypes.c_char_p), ("blck_size", ctypes.c_int64), ("blck_size_interleave", ctypes.c_int64),
+                ("type_size", ctypes.c_size_t), ("is_quantized", ctypes.c_bool), ("to_float", ctypes.c_void_p),
+                ("from_float_ref", ctypes.c_void_p)]
+
+
+class Ggml:
+    """ggml's quantize / dequantize through ctypes (ctypes drops the GIL, so threads run in parallel)."""
+
+    def __init__(self, lib: str):
+        self.lib = ctypes.CDLL(lib)
+        self.lib.ggml_quantize_chunk.restype = ctypes.c_size_t
+        self.lib.ggml_quantize_chunk.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                                                 ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+        self.lib.ggml_quantize_init.argtypes = [ctypes.c_int]
+        self.lib.ggml_get_type_traits.restype = ctypes.POINTER(TypeTraits)
+        self.lib.ggml_get_type_traits.argtypes = [ctypes.c_int]
+        self.to_float = {}
+        self.size = {}
+        for name, t in GGML_TYPES.items():
+            tr = self.lib.ggml_get_type_traits(t).contents
+            if tr.type_name is None or tr.type_name.decode().lower() != name:
+                raise SystemExit(f"ggml type {t} is {tr.type_name!r}, expected {name}: wrong libggml")
+            self.size[name] = (int(tr.blck_size), int(tr.type_size))
+            self.to_float[name] = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64)(tr.to_float)
+
+    def bpw(self, name: str) -> float:
+        b, s = self.size[name]
+        return 8.0 * s / b
+
+    def roundtrip(self, name: str, w: np.ndarray, imatrix: np.ndarray | None) -> np.ndarray:
+        """Quantize the rows of `w` (nrows, n_per_row) to `name` and dequantize: what llama-quantize stores."""
+        w = np.ascontiguousarray(w, dtype=np.float32)
+        nrows, n = w.shape
+        b, s = self.size[name]
+        dst = np.empty(nrows * (n // b) * s, dtype=np.uint8)
+        im = None if imatrix is None else np.ascontiguousarray(imatrix, dtype=np.float32)
+        self.lib.ggml_quantize_chunk(GGML_TYPES[name], w.ctypes.data, dst.ctypes.data, 0, nrows, n,
+                                     None if im is None else im.ctypes.data)
+        out = np.empty_like(w)
+        self.to_float[name](dst.ctypes.data, out.ctypes.data, w.size)
+        return out
+
+
+def read_imatrix(path: str) -> dict[str, np.ndarray]:
+    """llama-imatrix's GGUF: per tensor `<name>.in_sum2` (n_expert x n_per_row) and `<name>.counts`; value = sum/count,
+    1 where the count is 0 (tools/quantize/quantize.cpp)."""
+    sys.path.insert(0, str(HERE.parent.parent / "engine" / "third_party" / "strata-gguf-py"))
+    from gguf import GGUFReader
+    rd = GGUFReader(path)
+    sums, counts = {}, {}
+    for t in rd.tensors:
+        if t.name.endswith(".in_sum2"):
+            sums[t.name[:-8]] = np.asarray(t.data, dtype=np.float32)
+        elif t.name.endswith(".counts"):
+            counts[t.name[:-7]] = np.asarray(t.data, dtype=np.float32).reshape(-1)
+    out = {}
+    for name, s in sums.items():
+        c = counts[name]
+        s = s.reshape(len(c), -1)
+        v = np.ones_like(s)
+        nz = c > 0
+        v[nz] = s[nz] / c[nz, None]
+        out[name] = v
+    return out
+
+
+def cmd_sens(a) -> int:
+    g = Ggml(a.ggml_lib)
+    types = a.types.split(",")
+    for t in types:
+        g.lib.ggml_quantize_init(GGML_TYPES[t])
+    ref = R.NemoChonkRef(a.model, R.Num("fp32", True, False), log=lambda *x: None)
+    c = ref.cfg
+    taps = TapDump(a.taps)
+    stream_taps = TapDump(a.stream_taps or a.taps)
+    imat = read_imatrix(a.imatrix)
+    out_path = pathlib.Path(a.out)
+    res = json.loads(out_path.read_text()) if out_path.exists() else {"types": {}, "groups": {}}
+    for t in types:
+        res["types"][t] = g.bpw(t)
+    want = None if not a.blocks else {int(x) for x in a.blocks.split(",")}
+    pool = cf.ThreadPoolExecutor(a.threads)
+    torch.set_num_threads(a.threads)
+    for b, blk in enumerate(c.blocks):
+        if blk["ffn"] != "moe" or (want is not None and b not in want):
+            continue
+        if all(f"{b}.{gr}.{t}" in res["groups"] for gr in ("up", "down") for t in types):
+            continue
+        t0 = time.time()
+        p = f"layers.{blk['ffn_sub']}"
+        sc = torch.from_numpy(taps.get(f"blk.{b}.moe_in").astype(np.float32))
+        ids = torch.from_numpy(taps.get(f"blk.{b}.topk_ids").astype(np.int64))
+        wts = torch.from_numpy(taps.get(f"blk.{b}.topk_w").astype(np.float32))
+        n = min(len(sc), len(ids), len(wts))
+        sc, ids, wts = sc[:n], ids[:n], wts[:n]
+        st = stream_taps.get(f"blk.{b}.streams").astype(np.float64)
+        stream_ms = float(np.mean(st * st))
+        with torch.no_grad():
+            latent = ref.linear(sc, p + ".routed_expert_down_proj")
+            im_up = imat.get(f"blk.{b}.ffn_up_exps.weight")
+            im_dn = imat.get(f"blk.{b}.ffn_down_exps.weight")
+            if im_up is None or im_dn is None:
+                raise SystemExit(f"block {b}: no imatrix for ffn_up_exps / ffn_down_exps")
+            acc = torch.zeros(n, c.latent)
+            accq = {(gr, t): torch.zeros(n, c.latent) for gr in ("up", "down") for t in types}
+
+            def load(e):
+                w1 = R.dequant_mxfp4(ref.st.u8(f"{p}.experts.{e}.w1.weight"), ref.st.u8(f"{p}.experts.{e}.w1.weight_scale"))
+                w2 = R.dequant_mxfp4(ref.st.u8(f"{p}.experts.{e}.w2.weight"), ref.st.u8(f"{p}.experts.{e}.w2.weight_scale"))
+                w1n, w2n = w1.numpy(), w2.numpy()
+                q = {}
+                for t in types:
+                    q["up", t] = torch.from_numpy(g.roundtrip(t, w1n, im_up[e]))
+                    q["down", t] = torch.from_numpy(g.roundtrip(t, w2n, im_dn[e]))
+                return e, w1, w2, q
+
+            experts = sorted(torch.unique(ids).tolist())
+            batch = 2 * a.threads                          # bounded: one expert's round trips are about 100 MB
+
+            def done():
+                for i in range(0, len(experts), batch):
+                    yield from pool.map(load, experts[i:i + batch])
+
+            for e, w1, w2, q in done():
+                rows, slot = (ids == e).nonzero(as_tuple=True)
+                x = latent[rows]
+                wt = wts[rows, slot, None]
+                h = ref.relu2(x @ w1.T, routed=True)
+                acc.index_add_(0, rows, (h @ w2.T) * wt)
+                for t in types:
+                    hq = ref.relu2(x @ q["up", t].T, routed=True)
+                    accq["up", t].index_add_(0, rows, (hq @ w2.T) * wt)
+                    accq["down", t].index_add_(0, rows, (h @ q["down", t].T) * wt)
+
+            def routed(v):
+                return ref.linear(R.rms(v, ref.w(p + ".routed_expert_norm.weight"), c.eps), p + ".routed_expert_up_proj")
+
+            r0 = routed(acc)
+            r0_ms = float((r0.double() ** 2).mean())
+            for (gr, t), v in accq.items():
+                d = (routed(v) - r0).double()
+                mse = float((d ** 2).mean())
+                res["groups"][f"{b}.{gr}.{t}"] = {"block": b, "group": gr, "type": t, "mse": mse,
+                                                  "rel": mse / r0_ms, "err": mse / stream_ms}
+        out_path.write_text(json.dumps(res, indent=1))
+        msg = " ".join(f"{gr}/{t}={res['groups'][f'{b}.{gr}.{t}']['err']:.3e}" for gr in ("up", "down") for t in types)
+        print(f"block {b}: {n} tokens, {len(experts)} experts, {time.time() - t0:.0f}s  {msg}", flush=True)
+    return 0
+
+
+def cmd_alloc(a) -> int:
+    s = json.loads(pathlib.Path(a.sens).read_text())
+    bpw = s["types"]
+    types = [t for t in (a.types.split(",") if a.types else bpw) if t in bpw]
+    groups = sorted({(v["block"], v["group"]) for v in s["groups"].values()})
+    for b, gr in groups:
+        for t in types:
+            if f"{b}.{gr}.{t}" not in s["groups"]:
+                raise SystemExit(f"no measurement for block {b} {gr} {t}")
+    # bits per 256 weights, integer
+    unit = {t: round(bpw[t] * 256 / 8) for t in types}
+    cap = int(a.bpw * 256 / 8 * len(groups) + 1e-9)
+    INF = float("inf")
+    best = [0.0] + [INF] * cap
+    choice: list[list[int]] = []
+    for b, gr in groups:
+        nb = [INF] * (cap + 1)
+        ch = [-1] * (cap + 1)
+        for k, t in enumerate(types):
+            e, u = s["groups"][f"{b}.{gr}.{t}"]["err"], unit[t]
+            for used in range(cap - u + 1):
+                if best[used] < INF and best[used] + e < nb[used + u]:
+                    nb[used + u] = best[used] + e
+                    ch[used + u] = k
+        best = nb
+        choice.append(ch)
+    end = min(range(cap + 1), key=lambda i: best[i])
+    if best[end] == INF:
+        raise SystemExit("budget too small for the cheapest type")
+    pick = {}
+    used = end
+    for gi in range(len(groups) - 1, -1, -1):
+        k = choice[gi][used]
+        pick[groups[gi]] = types[k]
+        used -= unit[types[k]]
+    mean_bpw = sum(bpw[pick[g]] for g in groups) / len(groups)
+    out = {"bpw_budget": a.bpw, "bpw": mean_bpw, "err_sum": best[end],
+           "types": {f"{b}.{gr}": pick[(b, gr)] for b, gr in groups}}
+    for t in types:
+        u = [f"{b}.{gr}" for b, gr in groups if pick[(b, gr)] == t]
+        print(f"{t:8s} {len(u):3d} groups: {' '.join(u)}")
+    print(f"mean {mean_bpw:.4f} bpw (budget {a.bpw}), sum err {best[end]:.4e}")
+    for t in types:                                      # uniform choices near the budget, for comparison
+        print(f"  uniform {t}: {bpw[t]:.4f} bpw, sum err {sum(s['groups'][f'{b}.{gr}.{t}']['err'] for b, gr in groups):.4e}")
+    pathlib.Path(a.out).write_text(json.dumps(out, indent=1))
+    if a.args:
+        name = {"up": "ffn_up_exps", "down": "ffn_down_exps"}
+        lines = [f"--tensor-type 'blk\\.{b}\\.{name[gr]}={pick[(b, gr)]}'" for b, gr in groups]
+        pathlib.Path(a.args).write_text("# nc_qsens.py alloc: expert types per group\nNC_EXPERT_ARGS=(\n  " +
+                                        "\n  ".join(lines) + "\n)\n")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("sens")
+    p.add_argument("--model", required=True)
+    p.add_argument("--taps", required=True)
+    p.add_argument("--stream-taps", help="a dump with the streams taps (default --taps; a short prompt is enough)")
+    p.add_argument("--imatrix", required=True)
+    p.add_argument("--ggml-lib", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--types", default="iq2_s,iq3_xxs,iq3_s,mxfp4")
+    p.add_argument("--blocks", default="")
+    p.add_argument("--threads", type=int, default=16)
+    p = sub.add_parser("alloc")
+    p.add_argument("--sens", required=True)
+    p.add_argument("--bpw", type=float, default=3.3)
+    p.add_argument("--types", default="")
+    p.add_argument("--out", required=True)
+    p.add_argument("--args")
+    a = ap.parse_args()
+    return cmd_sens(a) if a.cmd == "sens" else cmd_alloc(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
