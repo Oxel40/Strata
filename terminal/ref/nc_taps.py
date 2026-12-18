@@ -30,6 +30,7 @@ Tap names (block index b counts the fused mixer + FFN blocks, 40 in Nano, not th
     logits                     [T, V]          fp32 logits (usually only the last row)
     tokens                     [T]             i32 prompt token ids
     greedy                     [N]             i32 greedy tokens after the prompt (rows = their positions)
+    greedy_gap                 [N]             f32 reference only: top-1 minus top-2 logit at each greedy step
 """
 from __future__ import annotations
 

@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import pathlib
 import struct
 import sys
@@ -37,7 +38,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from nc_taps import TapWriter  # noqa: E402
+from nc_taps import TapDump, TapWriter  # noqa: E402
 
 torch.set_grad_enabled(False)
 
@@ -261,6 +262,22 @@ class NemoChonkRef:
         self.num = num
         self.log = log
         self.expert_loads = 0
+        self.force: dict[int, dict[int, list[int]]] = {}   # --force-routing: block -> position -> expert ids
+
+    def set_forced_routing(self, dump_dir: str | pathlib.Path | None) -> None:
+        """Compute every MoE with the expert sets of another implementation's dump (its blk.<b>.topk_ids), so that
+        per-tap differences are numerics only. The `topk_ids` tap still holds this model's own selection, which
+        nc_compare checks against the other's with the router-key error rule. Positions without forced ids use
+        the model's own routing (e.g. the greedy decode after the prompt)."""
+        self.force = {}
+        if dump_dir is None:
+            return
+        d = TapDump(dump_dir)
+        for name in d.names():
+            m = re.match(r"blk\.(\d+)\.topk_ids$", name)
+            if m:
+                v = d.get(name)
+                self.force[int(m.group(1))] = {p: v[i].tolist() for i, p in enumerate(d.rows(name))}
 
     # -- weights
     def w(self, name: str) -> torch.Tensor:
@@ -382,14 +399,15 @@ class NemoChonkRef:
     def dense(self, x: torch.Tensor, prefix: str) -> torch.Tensor:
         return self.linear(self.relu2(self.linear(x, prefix + ".w1"), routed=False), prefix + ".w2")
 
-    def moe(self, sc: torch.Tensor, ffn_in: torch.Tensor, sub: int, taps: dict):
+    def moe(self, sc: torch.Tensor, ffn_in: torch.Tensor, sub: int, taps: dict, forced: torch.Tensor | None = None):
         c = self.cfg
         p = f"layers.{sub}"
         logits = sc @ self.w(p + ".gate.weight").T                     # fp32 (GateLinear force_fp32_compute)
         scores = torch.sigmoid(logits)
         bias = self.w(p + ".router_biases") if (p + ".router_biases") in self.st else None
         keys = scores if bias is None else (logits + bias if c.bias_space == "logit" else scores + bias)
-        ids = topk_stable(keys, c.topk)
+        own = topk_stable(keys, c.topk)
+        ids = forced if forced is not None else own
         wts = scores.gather(1, ids)
         wts = wts / wts.sum(-1, keepdim=True) * c.routed_scale
         latent = self.linear(sc, p + ".routed_expert_down_proj")        # [T, latent]
@@ -404,7 +422,7 @@ class NemoChonkRef:
         routed = rms(self.num.r(acc), self.w(p + ".routed_expert_norm.weight"), c.eps)
         routed = self.linear(self.num.r(routed), p + ".routed_expert_up_proj")
         shared = self.dense(ffn_in, p + ".shared_experts")
-        taps.update(router_logits=logits, router_keys=keys, topk_ids=ids, topk_w=wts, routed_out=routed, shared_out=shared)
+        taps.update(router_logits=logits, router_keys=keys, topk_ids=own, topk_w=wts, routed_out=routed, shared_out=shared)
         return routed + shared
 
     # -- forward
@@ -442,7 +460,11 @@ class NemoChonkRef:
                     out = self.dense(f_in, f"layers.{fs}.ffn.ffn")
                 else:
                     mt: dict = {}
-                    out = self.moe(sc, f_in, fs, mt)
+                    fmap = self.force.get(b)
+                    forced = None
+                    if fmap and all(p in fmap for p in positions):
+                        forced = torch.tensor([fmap[p] for p in positions], dtype=torch.long)
+                    out = self.moe(sc, f_in, fs, mt, forced)
                     for k2, v2 in mt.items():
                         tap(f"blk.{b}.{k2}", v2)
                 tap(f"blk.{b}.ffn_out", out)
@@ -473,18 +495,25 @@ def run_prompt(model: NemoChonkRef, tokens: list[int], out: pathlib.Path | None,
     logits = model.forward(tokens, st, tw)
     if tw is not None:
         tw.put("logits", logits[-1:].numpy(), [T - 1], rows=[T - 1])
-    generated = []
-    nxt = int(logits[-1].argmax())
+    generated, gaps = [], []
+
+    def pick(row: torch.Tensor) -> int:
+        top2 = torch.topk(row.float(), 2).values
+        gaps.append(float(top2[0] - top2[1]))      # greedy_gap: how near a tie this greedy step was
+        return int(row.argmax())
+
+    nxt = pick(logits[-1])
     for _ in range(gen):
         generated.append(nxt)
         if len(generated) == gen:
             break
-        nxt = int(model.forward([nxt], st)[-1].argmax())
+        nxt = pick(model.forward([nxt], st)[-1])
     if tw is not None:
         tw.put("tokens", np.array(tokens, dtype=np.int32), list(range(T)), rows=list(range(T)))
         if generated:
             gpos = list(range(T, T + len(generated)))
             tw.put("greedy", np.array(generated, dtype=np.int32), gpos, rows=gpos)
+            tw.put("greedy_gap", np.array(gaps[: len(generated)], dtype=np.float32), gpos, rows=gpos)
         tw.close()
     return logits[-1], generated
 
@@ -501,6 +530,8 @@ def main(argv=None) -> int:
     ap.add_argument("--rounding", choices=("fp32", "serve"), default="fp32")
     ap.add_argument("--no-qscale", action="store_true", help="keep raw BF16 for the qscale_weight linears")
     ap.add_argument("--act-mxfp8", action="store_true", help="MXFP8 activations into the qscale linears")
+    ap.add_argument("--force-routing", metavar="DUMP",
+                    help="use the expert sets of another dump (blk.<b>.topk_ids; with --prompts: one subfolder per prompt)")
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
@@ -518,8 +549,13 @@ def main(argv=None) -> int:
         out = None
         if a.out:
             out = pathlib.Path(a.out) / pr["name"] if a.prompts else pathlib.Path(a.out)
+        forced_dir = None
+        if a.force_routing:
+            forced_dir = pathlib.Path(a.force_routing) / pr["name"] if a.prompts else pathlib.Path(a.force_routing)
+        model.set_forced_routing(forced_dir)
         meta = {"impl": "nemochonk_ref", "model": str(a.model), "params_sha256_12": params_sha, "tokens": pr["tokens"],
-                "rounding": a.rounding, "qscale": not a.no_qscale, "act_mxfp8": a.act_mxfp8}
+                "rounding": a.rounding, "qscale": not a.no_qscale, "act_mxfp8": a.act_mxfp8,
+                "forced_routing": str(forced_dir) if forced_dir else None}
         t0 = time.time()
         last, gen = run_prompt(model, pr["tokens"], out, a.gen, a.tap_rows, meta)
         top = torch.topk(last, 5)

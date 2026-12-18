@@ -49,6 +49,7 @@ def make_dump(path: pathlib.Path, *, noise: float = 0.0, flip_row: int | None = 
 
 class Args:
     cos, rel, tie, kl = 0.9999, 1e-2, 1e-4, 1e-4
+    floor_factor = 1.5
 
 
 class NcCompare(unittest.TestCase):
@@ -114,6 +115,71 @@ class NcCompare(unittest.TestCase):
         ok, lines = nc_compare.compare_one(TapDump(self.d / "ref"), TapDump(self.d / "test"), Args())
         self.assertTrue(ok, "\n".join(lines))
         self.assertTrue(any(ln.startswith("blk.0.ffn_out") and "ok" in ln for ln in lines))
+
+
+class NcCompareFloor(unittest.TestCase):
+    """--floor: gates relative to the BF16 noise floor (the serve-mode reference vs the fp32 one)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = pathlib.Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_floor(self, test_noise, floor_noise=0.05, **test_kw):
+        make_dump(self.d / "ref")
+        make_dump(self.d / "floor", noise=floor_noise, seed=1)
+        make_dump(self.d / "test", noise=test_noise, seed=2, **test_kw)
+        return nc_compare.compare_one(TapDump(self.d / "ref"), TapDump(self.d / "test"), Args(), TapDump(self.d / "floor"))
+
+    def test_error_at_the_floor_passes_and_well_above_it_fails(self):
+        ok, lines = self.run_floor(0.05)            # rel about 5e-2: fails the absolute gate, but equals the floor
+        self.assertTrue(ok, "\n".join(lines))
+        ok, lines = self.run_floor(0.2)             # 4x the floor
+        self.assertFalse(ok)
+        self.assertEqual(lines[-1], "FIRST FAILING TAP: embd")
+
+    def test_a_flip_where_the_floor_also_flips_is_allowed(self):
+        make_dump(self.d / "ref")
+        make_dump(self.d / "floor", flip_row=2)
+        make_dump(self.d / "test", flip_row=2)
+        ok, lines = nc_compare.compare_one(TapDump(self.d / "ref"), TapDump(self.d / "test"), Args(), TapDump(self.d / "floor"))
+        self.assertTrue(ok, "\n".join(lines))
+        self.assertTrue(any("within the floor" in ln for ln in lines))
+
+    def test_a_flip_the_floor_does_not_explain_fails(self):
+        ok, lines = self.run_floor(0.0, floor_noise=0.0, flip_row=2)
+        self.assertFalse(ok)
+        self.assertEqual(lines[-1], "FIRST FAILING TAP: blk.1.topk_ids")
+
+    def test_greedy_may_diverge_only_at_a_near_tie(self):
+        for gap, want in ((0.05, True), (3.0, False)):
+            for side in ("ref", "floor", "test"):
+                tw = TapWriter(self.d / side)
+                tw.put("logits", np.zeros((1, 10), np.float32), [5], rows=[5])
+                g = np.array([7, 8, 9] if side != "test" else [7, 4, 4], np.int32)
+                tw.put("greedy", g, [6, 7, 8], rows=[6, 7, 8])
+                if side == "ref":
+                    tw.put("greedy_gap", np.array([2.0, gap, 1.0], np.float32), [6, 7, 8], rows=[6, 7, 8])
+                tw.close()
+            ok, lines = nc_compare.compare_one(TapDump(self.d / "ref"), TapDump(self.d / "test"), Args(), TapDump(self.d / "floor"))
+            self.assertEqual(ok, want, "\n".join(lines))
+
+    def test_forced_routing_compares_every_token(self):
+        for side in ("ref", "test"):
+            meta = {"forced_routing": "test"} if side == "ref" else {}
+            tw = TapWriter(self.d / side, meta=meta)
+            ids = np.array([[0, 1], [0, 1]], np.int32) if side == "ref" else np.array([[0, 1], [0, 2]], np.int32)
+            tw.put("blk.0.router_keys", np.array([[1.0, 0.9, 0.89995], [1.0, 0.9, 0.89995]], np.float32))
+            tw.put("blk.0.topk_ids", ids)
+            tw.put("blk.0.routed_out", np.ones((2, 8), np.float32))
+            tw.close()
+        ok, lines = nc_compare.compare_one(TapDump(self.d / "ref"), TapDump(self.d / "test"), Args())
+        self.assertTrue(ok, "\n".join(lines))
+        row = next(ln for ln in lines if ln.startswith("blk.0.routed_out"))
+        self.assertNotIn("skipped", row)
+        self.assertIn(" 2 ", row)
 
 
 if __name__ == "__main__":

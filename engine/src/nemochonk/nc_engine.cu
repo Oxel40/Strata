@@ -4455,9 +4455,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
 
-        // Parity taps (nc-taps-1, names as in terminal/ref/nc_taps.py) of the first prefill, every chunk that has rows
-        // at or after the --dump-rows window.
-        const bool tap = do_dump && cur_pos_ + chunk > impl_->taps.keep_from();
+        // Parity taps (nc-taps-1, names as in terminal/ref/nc_taps.py) of every chunk of the first prefill. The writer
+        // keeps the --dump-rows window, and topk_ids at every position (for the reference's --force-routing).
+        const bool tap = do_dump;
         const int tap_pos = cur_pos_;
         const std::vector<int64_t> tap_h = {(int64_t)chunk, (int64_t)H};
         const std::vector<int64_t> tap_s = {(int64_t)chunk, (int64_t)R, (int64_t)H};

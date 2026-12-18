@@ -143,9 +143,17 @@ attention, the expert cache, a HIP port, a default. "The output looks fine" does
    one exists. The engine writes the same taps with `strata-nemochonk --dump-taps DIR` (first prefill only).
 2. **Compare** with `terminal/tools/nc_compare.py ref_dir engine_dir`, which prints one row per tap per layer and
    names the **first** layer that fails. Fix that layer first. Later layers inherit its error.
-3. **Gates, same weights** (engine vs reference): cosine >= 0.9999 and relative L2 <= 1e-2 at every tap; `topk_ids`
-   identical except where the 10th and 11th scores are within 1e-4; last-position KL <= 1e-4; greedy tokens identical
-   for 64 tokens on every prompt (a near-tie flip is reported, not hidden).
+3. **Gates, same weights** (engine vs reference). *Tiny model and kernels:* cosine >= 0.9999 and relative L2 <= 1e-2
+   at every tap; `topk_ids` identical except where the 10th and 11th scores are within 1e-4; last-position KL <= 1e-4;
+   greedy tokens identical for 64 tokens on every prompt (a near-tie flip is reported, not hidden).
+   *Real model* (decided 2026-12-18): Mistral's own BF16 path already fails those gates against fp32 over 40 blocks.
+   So the real model is gated against the **BF16 noise floor**: the fp32 reference is the reference, and the serve-mode
+   reference (`--rounding serve`) is the floor (`nc_compare.py REF TEST --floor SERVE`). Per tap, the engine's error
+   must be at most 1.5x the floor's. A router flip is allowed where the floor also flips, or where the measured
+   router-key error explains it. Last-position KL must be <= max(1e-4, 2x the floor's). Greedy may diverge only at a
+   step whose top-2 gap in the reference is a near-tie. Per-tap tables use **forced routing**: both references run with
+   `--force-routing ENGINE_DUMP`, so one flip does not spread into every later tap. Greedy and KL come from the
+   unforced fp32 run.
 4. **Prompt set** includes one prompt over 2,048 tokens. Below that, the DSA indexer is never used
    (`n_kv <= topk`), so a short-prompt pass says nothing about it.
 5. **Quantized weights** get two checks. The engine must match the reference run on the same quantized weights

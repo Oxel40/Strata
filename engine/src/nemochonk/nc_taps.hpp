@@ -26,8 +26,8 @@ public:
         return !ec;
     }
     bool active() const { return !dir_.empty(); }
-    // Keep only rows at token position >= pos (--dump-rows N: the last N prompt positions). `tokens`, `greedy` and
-    // `logits` are always written whole. A later call for the same tap appends its rows when they continue it
+    // Keep only rows at token position >= pos (--dump-rows N: the last N prompt positions). `tokens`, `greedy`,
+    // `logits` and `*.topk_ids` are always written whole. A later call for the same tap appends its rows when they continue it
     // (prefill chunks), and otherwise replaces it.
     void set_keep_from(int pos) { keep_from_ = pos; }
     int keep_from() const { return keep_from_; }
@@ -52,7 +52,9 @@ private:
         size_t row = 1;
         for (size_t i = 1; i < shape.size(); ++i) row *= (size_t)shape[i];
         int64_t r0 = 0;
-        const bool whole = (name == "tokens" || name == "greedy" || name == "logits");
+        // topk_ids are small and the reference's --force-routing needs them at every position
+        const bool whole = (name == "tokens" || name == "greedy" || name == "logits" ||
+                            (name.size() > 9 && name.compare(name.size() - 9, 9, ".topk_ids") == 0));
         if (!whole && first_pos < keep_from_) r0 = std::min<int64_t>(shape[0], (int64_t)keep_from_ - first_pos);
         if (r0 >= shape[0]) return;
         const int pos0 = first_pos + (int)r0;

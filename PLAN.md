@@ -493,3 +493,6 @@ so the scale can be recomputed from the BF16 weights.
 8. Activations of the `qscale` linears: **weights only**. No MXFP8 activation quant in the engine. Its effect is measured
    once with the reference's `--act-mxfp8` and recorded.
 9. The factory **stays paused through M2**. It is resumed when M2 is reported done.
+10. M2's real-model gate (replaces item 7 after measuring the floor): the **noise-floor gate against the fp32
+    reference**, as written in CLAUDE.md rule 3. The serve-mode reference turned out to be as far from fp32 as the
+    engine is, so it is the floor, not the reference.
