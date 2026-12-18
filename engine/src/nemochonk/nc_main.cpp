@@ -142,7 +142,8 @@ void print_usage() {
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
-        "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
+        "  --dump-taps DIR        Write the parity taps of the first prefill (nc-taps-1; terminal/tools/nc_compare.py)\n"
+        "  --tensor-table FILE    Write a TSV of every checkpoint tensor and where it was loaded (VRAM / RAM)\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
@@ -600,6 +601,7 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
+        else if (a == "--tensor-table") opts.tensor_table_path = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
@@ -829,19 +831,11 @@ int main(int argc, char** argv) {
     double pp_s = std::chrono::duration<double>(t_pp1 - t_pp0).count();
 
     if (!opts.dump_taps_dir.empty() && !logits.empty()) {
-        std::vector<std::pair<float, int>> top;
-        top.reserve(logits.size());
-        for (int i = 0; i < (int)logits.size(); ++i) top.push_back({logits[(size_t)i], i});
-        std::partial_sort(top.begin(), top.begin() + 32, top.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::ofstream ofs(opts.dump_taps_dir + "/logits_top32.txt");
-        for (int i = 0; i < 32; ++i) {
-            ofs << i << "\t" << top[(size_t)i].second << "\t" << top[(size_t)i].first
-                << "\t" << tok.decode_token(top[(size_t)i].second, true) << "\n";
-        }
-        std::ofstream lbin(opts.dump_taps_dir + "/last_logits.bin", std::ios::binary);
-        lbin.write(reinterpret_cast<const char*>(logits.data()), (std::streamsize)(logits.size() * sizeof(float)));
-        std::fprintf(stderr, "[nc] Dumped parity taps + top-32 logits to %s\n", opts.dump_taps_dir.c_str());
+        const int last_pos = (int)eng.cur_pos() - 1;
+        eng.dump_tap_f32("logits", logits.data(), {1, (int64_t)logits.size()}, last_pos);
+        std::vector<int32_t> ids32(prompt_ids.begin(), prompt_ids.end());
+        eng.dump_tap_i32("tokens", ids32.data(), {(int64_t)ids32.size()}, 0);
+        std::fprintf(stderr, "[nc] Dumped parity taps (nc-taps-1) to %s\n", opts.dump_taps_dir.c_str());
     }
 
     if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
@@ -889,6 +883,10 @@ int main(int argc, char** argv) {
     }
     auto t_tg1 = std::chrono::steady_clock::now();
     double tg_s = std::chrono::duration<double>(t_tg1 - t_tg0).count();
+    if (!opts.dump_taps_dir.empty() && !gen_ids.empty()) {
+        std::vector<int32_t> g32(gen_ids.begin(), gen_ids.end());
+        eng.dump_tap_i32("greedy", g32.data(), {(int64_t)g32.size()}, (int)prompt_ids.size());
+    }
 
     const auto& st = eng.stats();
     double hit_pct = st.total_expert_lookups > 0

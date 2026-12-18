@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include "nc_taps.hpp"
 #include "nc_elastic.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
@@ -597,6 +598,56 @@ struct NcEngine::Impl {
     bool p2p_ok = false;
     std::vector<bool> p2p_pair; // p2p_pair[gi] = true if GPU gi-1 <-> GPU gi supports peer access
     bool taps_dumped = false;
+    NcTapDump taps;  // --dump-taps: nc-taps-1 parity dump of the first prefill (see nc_taps.hpp)
+
+    // --tensor-table: where each checkpoint tensor went at load ("VRAM", "RAM", "VRAM+RAM") and how many bytes it
+    // takes there. Only the Safetensors loader records; write_tensor_table() lists unrecorded tensors as unused.
+    // A tensor can sit in more than one place (an expert in a VRAM slot keeps its host copy for LRU promotion):
+    // `where` lists each place once, `bytes` is its size in one place.
+    struct TensorPlace { std::vector<std::string> where; size_t bytes = 0; std::string note; };
+    std::map<std::string, TensorPlace> tensor_place;
+    void place(const std::string& name, const char* where, size_t bytes, const char* note = "") {
+        auto& tp = tensor_place[name];
+        if (std::find(tp.where.begin(), tp.where.end(), where) == tp.where.end()) tp.where.push_back(where);
+        tp.bytes = std::max(tp.bytes, bytes);
+        if (*note) tp.note = note;
+    }
+
+    void tap_bf16(int gpu_slot, const std::string& name, const __nv_bfloat16* d_ptr,
+                  const std::vector<int64_t>& shape, int first_pos) {
+        size_t n = 1;
+        for (int64_t s : shape) n *= (size_t)s;
+        cudaSetDevice(gpus[(size_t)gpu_slot].dev_id);
+        cudaStreamSynchronize(gpus[(size_t)gpu_slot].stream);
+        std::vector<uint16_t> raw(n);
+        cudaMemcpy(raw.data(), d_ptr, n * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        std::vector<float> buf(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t u = (uint32_t)raw[i] << 16;
+            std::memcpy(&buf[i], &u, sizeof(float));
+        }
+        taps.put_f32(name, buf.data(), shape, first_pos);
+    }
+    void tap_f32(int gpu_slot, const std::string& name, const float* d_ptr,
+                 const std::vector<int64_t>& shape, int first_pos) {
+        size_t n = 1;
+        for (int64_t s : shape) n *= (size_t)s;
+        cudaSetDevice(gpus[(size_t)gpu_slot].dev_id);
+        cudaStreamSynchronize(gpus[(size_t)gpu_slot].stream);
+        std::vector<float> buf(n);
+        cudaMemcpy(buf.data(), d_ptr, n * sizeof(float), cudaMemcpyDeviceToHost);
+        taps.put_f32(name, buf.data(), shape, first_pos);
+    }
+    void tap_i32(int gpu_slot, const std::string& name, const int32_t* d_ptr,
+                 const std::vector<int64_t>& shape, int first_pos) {
+        size_t n = 1;
+        for (int64_t s : shape) n *= (size_t)s;
+        cudaSetDevice(gpus[(size_t)gpu_slot].dev_id);
+        cudaStreamSynchronize(gpus[(size_t)gpu_slot].stream);
+        std::vector<int32_t> buf(n);
+        cudaMemcpy(buf.data(), d_ptr, n * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        taps.put_i32(name, buf.data(), shape, first_pos);
+    }
     bool record_gdp_hist = false;
     std::vector<float> h_spec_logits;      // one verify row of logits for MTP speculative sampling
     int fp8_linear_count = 0;
@@ -902,32 +953,8 @@ struct NcEngine::Impl {
         if (h_streams_bridge) cudaFreeHost(h_streams_bridge);
     }
 
-    void dump_f32_device(int gpu_slot, const float* d_ptr, size_t n, const std::string& path) {
-        if (path.empty()) return;
-        cudaSetDevice(gpus[gpu_slot].dev_id);
-        cudaStreamSynchronize(gpus[gpu_slot].stream);
-        std::vector<float> buf(n);
-        cudaMemcpy(buf.data(), d_ptr, n * sizeof(float), cudaMemcpyDeviceToHost);
-        std::ofstream ofs(path, std::ios::binary);
-        ofs.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize)(n * sizeof(float)));
-    }
-
-    void dump_bf16_as_f32_device(int gpu_slot, const __nv_bfloat16* d_ptr, size_t n, const std::string& path) {
-        if (path.empty()) return;
-        cudaSetDevice(gpus[gpu_slot].dev_id);
-        cudaStreamSynchronize(gpus[gpu_slot].stream);
-        std::vector<uint16_t> raw(n);
-        cudaMemcpy(raw.data(), d_ptr, n * sizeof(uint16_t), cudaMemcpyDeviceToHost);
-        std::vector<float> buf(n);
-        for (size_t i = 0; i < n; ++i) {
-            uint32_t u = (uint32_t)raw[i] << 16;
-            std::memcpy(&buf[i], &u, sizeof(float));
-        }
-        std::ofstream ofs(path, std::ios::binary);
-        ofs.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize)(n * sizeof(float)));
-    }
-
     bool upload_bf16(GpuCtx& g, const std::string& name, size_t elems, __nv_bfloat16*& dst, std::string& err) {
+        place(name, "VRAM", elems * 2, "bf16");
         dst = g.dev_alloc<__nv_bfloat16>(elems, err);
         if (!dst) return false;
         std::vector<uint16_t> tmp(elems);
@@ -937,12 +964,80 @@ struct NcEngine::Impl {
     }
 
     bool upload_f32(GpuCtx& g, const std::string& name, size_t elems, float*& dst, std::string& err) {
+        place(name, "VRAM", elems * 4, "f32");
         dst = g.dev_alloc<float>(elems, err);
         if (!dst) return false;
         std::vector<float> tmp;
         if (!st.read_as_f32(name, tmp, elems, err)) return false;
         NC_CUDA_CHECK(cudaMemcpy(dst, tmp.data(), elems * sizeof(float), cudaMemcpyHostToDevice));
         return true;
+    }
+
+    // --tensor-table: one TSV row per checkpoint tensor (name, dtype, shape, file bytes, placement, bytes there,
+    // note), then totals. The totals also print measured VRAM in use (cudaMemGetInfo) and the process's RSS.
+    bool write_tensor_table(const std::string& path, std::string& err) const {
+        std::ofstream f(path);
+        if (!f) { err = "cannot write --tensor-table " + path; return false; }
+        f << "name\tdtype\tshape\tfile_bytes\tplacement\tbytes_there\tnote\n";
+        std::map<std::string, std::pair<size_t, size_t>> by_place;   // placement -> (tensors, bytes)
+        size_t vram = 0, ram = 0, unused_n = 0, unused_b = 0;
+        std::vector<std::string> names;
+        names.reserve(st.tensors.size());
+        for (const auto& kv : st.tensors) names.push_back(kv.first);
+        std::sort(names.begin(), names.end());
+        for (const auto& name : names) {
+            const TensorLoc& loc = st.tensors.at(name);
+            std::string shape;
+            for (size_t i = 0; i < loc.shape.size(); ++i) shape += (i ? "x" : "") + std::to_string(loc.shape[i]);
+            auto it = tensor_place.find(name);
+            std::string where = "unused", note;
+            size_t bytes = 0;
+            bool in_vram = false, in_ram = false;
+            if (it != tensor_place.end()) {
+                where.clear();
+                for (const auto& w : it->second.where) {
+                    where += (where.empty() ? "" : "+") + w;
+                    in_vram |= (w == "VRAM");
+                    in_ram |= (w == "RAM");
+                }
+                bytes = it->second.bytes;
+                note = it->second.note;
+            } else {
+                unused_n++;
+                unused_b += (size_t)loc.nbytes;
+            }
+            f << name << "\t" << loc.dtype << "\t" << shape << "\t" << loc.nbytes << "\t" << where << "\t" << bytes
+              << "\t" << note << "\n";
+            auto& bp = by_place[where];
+            bp.first++;
+            bp.second += (where == "unused") ? (size_t)loc.nbytes : bytes;
+            if (in_vram) vram += bytes;   // a tensor in VRAM and RAM counts once in each
+            if (in_ram) ram += bytes;
+        }
+        const double gib = 1024.0 * 1024.0 * 1024.0;
+        std::fprintf(stderr, "[nc] Tensor table: %s (%zu tensors)\n", path.c_str(), names.size());
+        for (const auto& [where, nb] : by_place)
+            std::fprintf(stderr, "[nc]   %-10s %6zu tensors %8.2f GiB%s\n", where.c_str(), nb.first, nb.second / gib,
+                         where == "unused" ? " (in the files, not loaded)" : (where.find('+') != std::string::npos ? " (in each place)" : ""));
+        std::fprintf(stderr, "[nc]   checkpoint tensors in VRAM: %.2f GiB, in RAM: %.2f GiB, unused: %zu tensors (%.2f GiB)\n",
+                     vram / gib, ram / gib, unused_n, unused_b / gib);
+        for (const auto& g : gpus) {
+            size_t fr = 0, tot = 0;
+            cudaSetDevice(g.dev_id);
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess)
+                std::fprintf(stderr, "[nc]   measured GPU %d (%s): %.2f GiB in use of %.2f GiB (weights + KV + scratch + runtime)\n",
+                             g.dev_id, g.dev_name.c_str(), (tot - fr) / gib, tot / gib);
+        }
+        std::ifstream ps("/proc/self/status");
+        for (std::string line; std::getline(ps, line);)
+            if (line.rfind("VmRSS:", 0) == 0 || line.rfind("VmHWM:", 0) == 0) std::fprintf(stderr, "[nc]   measured host %s\n", line.c_str());
+        return true;
+    }
+
+    static std::string qscale_name(const std::string& weight_name) {
+        std::string base = weight_name;
+        if (base.size() >= 7 && base.compare(base.size() - 7, 7, ".weight") == 0) base = base.substr(0, base.size() - 7);
+        return base + ".qscale_weight";
     }
 
     // Unified BF16 OR FP8-E4M3 block-32 Safetensors linear loader
@@ -1006,6 +1101,8 @@ struct NcEngine::Impl {
                 std::vector<uint16_t> buf(elems);
                 if (!st.read_bf16(weight_name, buf.data(), elems, err)) return false;
                 if (!apply_qscale_if_present(weight_name, N, K, buf.data(), err)) return false;
+                place(weight_name, "VRAM", elems * 2, "bf16, E4M3 round trip at load");
+                place(qscale_name(weight_name), "applied", 0, "folded into the weight");
                 out.bf16 = g.dev_alloc<__nv_bfloat16>(elems, err);
                 if (!out.bf16) return false;
                 NC_CUDA_CHECK(cudaMemcpy(out.bf16, buf.data(), elems * sizeof(uint16_t), cudaMemcpyHostToDevice));
@@ -1022,6 +1119,7 @@ struct NcEngine::Impl {
 
             std::vector<uint8_t> wbuf(wbytes);
             if (!st.read_into(*loc, wbuf.data(), wbytes, err)) return false;
+            place(weight_name, "VRAM", wbytes + sbytes, "fp8 + e8m0 scales");
             out.fp8 = g.dev_alloc<uint8_t>(wbytes, err);
             if (!out.fp8) return false;
             NC_CUDA_CHECK(cudaMemcpy(out.fp8, wbuf.data(), wbytes, cudaMemcpyHostToDevice));
@@ -1095,6 +1193,9 @@ struct NcEngine::Impl {
                 uint16_t* dst = buf.data() + row_off * (size_t)K;
                 if (!st.read_bf16(it.first, dst, elems, err)) return false;
                 if (!apply_qscale_if_present(it.first, it.second, K, dst, err)) return false;
+                const bool qs = find_qscale_tensor(it.first) != nullptr;
+                place(it.first, "VRAM", elems * 2, qs ? "bf16, E4M3 round trip at load (stacked)" : "bf16 (stacked)");
+                if (qs) place(qscale_name(it.first), "applied", 0, "folded into the weight");
                 row_off += (size_t)it.second;
             }
             out.bf16 = g.dev_alloc<__nv_bfloat16>((size_t)total_N * (size_t)K, err);
@@ -1115,6 +1216,7 @@ struct NcEngine::Impl {
                 size_t wb = (size_t)it.second * (size_t)K;
                 size_t sb = (size_t)it.second * (size_t)(K / 32);
                 if (!st.read_into(*l, wbuf.data() + row_off * (size_t)K, wb, err)) return false;
+                place(it.first, "VRAM", wb + sb, "fp8 + e8m0 scales (stacked)");
                 std::string base = it.first;
                 if (base.size() >= 7 && base.compare(base.size() - 7, 7, ".weight") == 0) {
                     base = base.substr(0, base.size() - 7);
@@ -1321,6 +1423,18 @@ struct NcEngine::Impl {
         }
         m.host_arena_bytes = cur_off;
         if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        for (int e = 0; e < E; ++e) {
+            const auto& sl = m.slices[(size_t)e];
+            const bool host = !(in_peer[(size_t)e] || (in_vram[(size_t)e] && skip_host_for_vram));
+            const std::string ep = m.ckpt_prefix + ".experts." + std::to_string(e);
+            for (const char* part : {".w1.weight", ".w1.weight_scale", ".w2.weight", ".w2.weight_scale"}) {
+                const TensorLoc* l = st.find(ep + part);
+                const size_t b = l ? (size_t)l->nbytes : 0;
+                if (in_vram[(size_t)e]) place(ep + part, "VRAM", b, sl.fmt == ExpertFmt::MXFP4 ? "expert VRAM slot" : "expert slot");
+                if (in_peer[(size_t)e]) place(ep + part, "PEER", b, "expert peer slot");
+                if (host) place(ep + part, "RAM", b, in_vram[(size_t)e] ? "expert, host copy kept for LRU" : "expert, host");
+            }
+        }
 
         // Load host-resident experts in parallel
         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
@@ -3152,6 +3266,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         impl_->tok_emb_qtype = NcQuantType::BF16;
         impl_->tok_emb_row_bytes = (size_t)cfg_.dim * 2;
         impl_->tok_emb_raw.reset(new uint8_t[emb_elems * 2]);
+        impl_->place("tok_embeddings.weight", "RAM", emb_elems * 2, "bf16, rows gathered on the host");
         if (!impl_->st.read_bf16("tok_embeddings.weight",
                                  reinterpret_cast<uint16_t*>(impl_->tok_emb_raw.get()), emb_elems, err)) return false;
     }
@@ -3823,6 +3938,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     reset_state();
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!opts.tensor_table_path.empty() && !impl_->is_gguf) {
+        if (!impl_->write_tensor_table(opts.tensor_table_path, err)) return false;
+    }
     if (!opts.quiet) {
         std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | kv=%s | chunk=%d\n",
                      load_s, impl_->cpu_pool->num_threads(), active_mxfp4_cpu_isa(), strata::quant::sk::active_sk_isa(),
@@ -4037,6 +4155,14 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
     return best->pos;
 }
 
+void NcEngine::dump_tap_f32(const std::string& name, const float* data, const std::vector<int64_t>& shape, int first_pos) {
+    if (impl_ && impl_->taps.active()) impl_->taps.put_f32(name, data, shape, first_pos);
+}
+
+void NcEngine::dump_tap_i32(const std::string& name, const int32_t* data, const std::vector<int64_t>& shape, int first_pos) {
+    if (impl_ && impl_->taps.active()) impl_->taps.put_i32(name, data, shape, first_pos);
+}
+
 bool NcEngine::forward_tokens(const int* token_ids, int T,
                               bool need_full_logits,
                               std::vector<float>* out_last_logits,
@@ -4205,9 +4331,14 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
 
-        if (do_dump && done == 0) {
-            std::filesystem::create_directories(opts_.dump_taps_dir);
-            impl_->dump_bf16_as_f32_device(0, g0.d_emb_in, (size_t)chunk * H, opts_.dump_taps_dir + "/embed.bin");
+        // Parity taps (nc-taps-1, names as in terminal/ref/nc_taps.py) for the first chunk of the first prefill.
+        const bool tap = do_dump && done == 0;
+        const int tap_pos = cur_pos_;
+        const std::vector<int64_t> tap_h = {(int64_t)chunk, (int64_t)H};
+        const std::vector<int64_t> tap_s = {(int64_t)chunk, (int64_t)R, (int64_t)H};
+        if (tap) {
+            if (!impl_->taps.active()) impl_->taps.open(opts_.dump_taps_dir, "{\"impl\": \"strata-nemochonk\"}");
+            impl_->tap_bf16(0, "embd", g0.d_emb_in, tap_h, tap_pos);
         }
 
         for (int gi = 0; gi < n_gpus; ++gi) {
@@ -4247,12 +4378,26 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                                          bw.moe.shortcut_pre_norm, g.d_shortcut,
                                          chunk, H, R, cfg_.norm_eps, g.stream, pb, sc_q8);
                     impl_->queue_moe_router(g, bw.moe, cfg_, g.d_shortcut, chunk, sc_q8);
+                    if (tap) {
+                        const int E = cfg_.num_experts, K = cfg_.num_experts_per_tok;
+                        const bool sd = (chunk <= GpuCtx::SINGLE_D2H_MAX_T && K <= GpuTaskPacket::MAX_K && g.d_router_d2h != nullptr);
+                        const int32_t* d_tids = sd ? reinterpret_cast<const int32_t*>(g.d_router_d2h) : g.d_topk_ids;
+                        const float* d_twts = sd ? reinterpret_cast<const float*>(g.d_router_d2h + Impl::single_d2h_ids_bytes(chunk, K))
+                                                 : g.d_topk_wts;
+                        const std::string bp = "blk." + std::to_string(b) + ".";
+                        impl_->tap_bf16(gi, bp + "moe_in", g.d_shortcut, tap_h, tap_pos);
+                        impl_->tap_f32(gi, bp + "router_logits", g.d_router_logits, {(int64_t)chunk, (int64_t)E}, tap_pos);
+                        impl_->tap_i32(gi, bp + "topk_ids", d_tids, {(int64_t)chunk, (int64_t)K}, tap_pos);
+                        impl_->tap_f32(gi, bp + "topk_w", d_twts, {(int64_t)chunk, (int64_t)K}, tap_pos);
+                    }
                 }
+                const std::string tp = "blk." + std::to_string(b) + ".";
 
                 uint8_t* attn_q8 = dec_q8 ? g.d_act_q8 : nullptr;
                 nc_wide_read_rmsnorm(g.d_streams, bw.attn_conn.d_read_logit,
                                      bw.attn_norm, g.d_normed,
                                      chunk, H, R, cfg_.norm_eps, g.stream, pb, attn_q8);
+                if (tap) impl_->tap_bf16(gi, tp + "attn_in", g.d_normed, tap_h, tap_pos);
                 if (spec.mixer == MixerKind::GDP) {
                     impl_->run_gdp_mixer(g, bw.gdp, impl_->gdp_states[(size_t)spec.gdp_idx],
                                          cfg_, g.d_normed, g.d_mixer_out, chunk, attn_q8);
@@ -4260,20 +4405,24 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     impl_->run_dsa_mixer(g, bw.dsa, impl_->dsa_caches[(size_t)spec.dsa_idx],
                                          cfg_, g.d_normed, g.d_mixer_out, cur_pos_, chunk, attn_q8);
                 }
+                if (tap) impl_->tap_bf16(gi, tp + "mixer_out", g.d_mixer_out, tap_h, tap_pos);
 
                 nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                               bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                               cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+                if (tap && spec.ffn != FfnKind::NONE) impl_->tap_f32(gi, tp + "mixer_streams", g.d_streams, tap_s, tap_pos);
 
                 if (spec.ffn == FfnKind::DENSE) {
                     uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w1.qtype)) ? g.d_act_q8 : nullptr;
                     nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
                                          bw.ffn_norm, g.d_ffn_in,
                                          chunk, H, R, cfg_.norm_eps, g.stream, pb, ffn_q8);
+                    if (tap) impl_->tap_bf16(gi, tp + "ffn_in", g.d_ffn_in, tap_h, tap_pos);
                     nc_linear(g.cublas, g.d_ffn_in, bw.dense.w1, g.d_dense_inter, chunk, g.d_fp8_deq, g.stream, ffn_q8, g.d_act_q8, g.fp8_deq_elems);
                     uint8_t* dinter_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w2.qtype)) ? g.d_act_q8 : nullptr;
                     nc_clamped_relu2_inplace(g.d_dense_inter, (int64_t)chunk * cfg_.hidden_dim, cfg_.clamp_scale, g.stream, dinter_q8, cfg_.hidden_dim);
                     nc_linear(g.cublas, g.d_dense_inter, bw.dense.w2, g.d_ffn_out, chunk, g.d_fp8_deq, g.stream, dinter_q8, g.d_act_q8, g.fp8_deq_elems);
+                    if (tap) impl_->tap_bf16(gi, tp + "ffn_out", g.d_ffn_out, tap_h, tap_pos);
                     nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
@@ -4282,21 +4431,22 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
                                          bw.ffn_norm, g.d_ffn_in,
                                          chunk, H, R, cfg_.norm_eps, g.stream, pb, ffn_q8);
+                    if (tap) impl_->tap_bf16(gi, tp + "ffn_in", g.d_ffn_in, tap_h, tap_pos);
                     impl_->queue_moe_shared(g, bw.moe, cfg_, g.d_ffn_in, g.d_shared_out, chunk, ffn_q8);
                     impl_->sync_and_dispatch_moe(g, bw.moe, cfg_, chunk,
                                                  opts_.shortcut_overlap, opts_.promote_thresh,
                                                  stats_, moe_plan);
                     impl_->finish_moe_routed(g, bw.moe, cfg_, g.d_routed_out, chunk, stats_, moe_plan);
+                    if (tap) {
+                        impl_->tap_bf16(gi, tp + "routed_out", g.d_routed_out, tap_h, tap_pos);
+                        impl_->tap_bf16(gi, tp + "shared_out", g.d_shared_out, tap_h, tap_pos);
+                    }
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
                 }
 
-                if (do_dump && done == 0 && (b <= 5 || b == cfg_.num_blocks() - 1)) {
-                    char fn[256];
-                    std::snprintf(fn, sizeof(fn), "%s/block_%02d_streams.bin", opts_.dump_taps_dir.c_str(), b);
-                    impl_->dump_f32_device(gi, g.d_streams, (size_t)chunk * R * H, fn);
-                }
+                if (tap) impl_->tap_f32(gi, tp + "streams", g.d_streams, tap_s, tap_pos);
             }
         }
 
@@ -4337,8 +4487,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 
         if (is_last_chunk) {
             if (do_dump) {
-                impl_->dump_bf16_as_f32_device(n_gpus - 1, gl.d_final_h, (size_t)chunk * H,
-                                               opts_.dump_taps_dir + "/final_norm.bin");
+                impl_->tap_bf16(n_gpus - 1, "final_h", gl.d_final_h, {(int64_t)chunk, (int64_t)H}, cur_pos_ - chunk);
                 impl_->taps_dumped = true;
             }
 

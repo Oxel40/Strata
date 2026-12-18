@@ -98,6 +98,12 @@ For them, set `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VAL
 seen), `test_archive_gaps` (1), `test_connections` (1, message text), `test_qwen4_mtp_key_repair` (1),
 `test_telemetry_adl` (1). A failure outside this list is new.
 
+**`tools/check` py-tests talks to the factory's server.** `Runner.engine_alive()` (`strata_cli/launch/runner.py`) sends a
+real `GET http://127.0.0.1:8080/health`, and `test_tui3.SaveWaitsForRestartAnswer` and `test_tui_stress_launch.SecondLaunchTests`
+do not mock it. With the factory paused, `/health` says `loaded: false`, and 3 of those tests fail (found 2026-12-18; the
+model was not reloaded, RAM stayed free). They depend on the factory's state, not on our code. Fixing the tests
+(mock `engine_alive`) is an upstream change; ask first.
+
 ```sh
 V=/home/erik/Documents/gits/Strata/nano-builds/venv/bin/python
 $V tools/check --jobs 16                          # whole check with the venv (STRATA_CHECK_HIP_ARCHS=gfx1101 for hip-compile)
@@ -108,6 +114,22 @@ python terminal/tools/test_setup_<name>.py        # setup tests, no GPU, no down
 python -m pytest terminal/tests/test_setup_nemochonk.py   # after M0 (file comes with #10138)
 ```
 
+NemoChonk parity tools (M1). Model files and dumps live in `strata-nano/` on the NVMe (`N` below).
+
+```sh
+N=/run/media/erik/7092D9D692D9A0C0/strata-nano; B=/home/erik/Documents/gits/Strata/nano-builds
+# fp32 reference (torch, CPU; system python has torch). --rounding serve = BF16 where vLLM rounds; --no-qscale = like llama.cpp
+python3 terminal/ref/nemochonk_ref.py --model $N/official --tokens 1,2599,9056 --out $N/dumps/x/ref --gen 4
+# engine taps and tensor table; --expert-profile off, or the engine writes nemochonk.eprof into the model dir
+HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/official --ids 1,2599,9056 --gen 4 \
+  --expert-profile off --dump-taps $N/dumps/x/eng --tensor-table $N/dumps/x/tensors.tsv
+python3 terminal/tools/nc_compare.py $N/dumps/x/ref $N/dumps/x/eng       # exit 0 pass, 1 gate failed, 2 bad input
+python3 terminal/tools/nc_tiny_model.py $N/tiny-a --tekken $N/official/tekken.json   # tiny M-*EME model
+# llama.cpp 80ca635e1 (CPU build in $B/llama.cpp/build-cpu; converter venv $B/venv-llama) and its tap writer
+$B/venv-llama/bin/python $B/llama.cpp/convert_hf_to_gguf.py --mistral-format --outtype bf16 --outfile $N/tiny-a-gguf/tiny-a-bf16.gguf $N/tiny-a
+$B/llamacpp_ids $N/tiny-a-gguf/tiny-a-bf16.gguf 1,17,256 $N/dumps/x/llama 8        # built from terminal/ref/llamacpp_ids.cpp
+```
+
 ## Rule: every model change is checked against reference dumps, layer by layer
 
 A change to anything that touches model numerics needs this check: weight loading, a kernel, a quant, the router,
@@ -116,8 +138,9 @@ attention, the expert cache, a HIP port, a default. "The output looks fine" does
 1. **Reference.** The fp32 reference (`terminal/ref/nemochonk_ref.py`, PLAN.md M1) on the same weights dumps named
    tensors (taps) for a fixed prompt set. Taps: `embd`; per layer `attn_in` (after stream read + norm),
    `mixer_out`, `streams` (after write), `ffn_in`, `moe_in` (shortcut read), `router_logits`, `topk_ids`,
-   `topk_w`, `moe_out`; then `final_h` and `logits`. The tap names follow llama.cpp's `cb()` names where one exists.
-   The engine writes the same taps under an env switch (e.g. `STRATA_NC_DUMP=dir`).
+   `topk_w`, `routed_out`, `shared_out`, `ffn_out`; then `final_h`, `logits`, `tokens`, `greedy`. The full list and
+   the file format (`nc-taps-1`) are in `terminal/ref/nc_taps.py`. The tap names follow llama.cpp's `cb()` names where
+   one exists. The engine writes the same taps with `strata-nemochonk --dump-taps DIR` (first prefill only).
 2. **Compare** with `terminal/tools/nc_compare.py ref_dir engine_dir`, which prints one row per tap per layer and
    names the **first** layer that fails. Fix that layer first. Later layers inherit its error.
 3. **Gates, same weights** (engine vs reference): cosine >= 0.9999 and relative L2 <= 1e-2 at every tap; `topk_ids`

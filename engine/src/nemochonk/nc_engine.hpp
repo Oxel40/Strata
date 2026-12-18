@@ -45,7 +45,8 @@ struct NcEngineOpts {
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
-    std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
+    std::string tensor_table_path;      // --tensor-table FILE: TSV of every checkpoint tensor and where it was placed
+    std::string dump_taps_dir;          // --dump-taps DIR: nc-taps-1 parity dump of the first prefill (nc_taps.hpp)
     bool quiet = false;
 };
 
@@ -293,6 +294,11 @@ public:
     // as plain sampling with the same parameters. Draws from `rng`.
     bool step_mtp_sample(int last_token, int depth, const NcSamplingParams& sp, std::mt19937_64& rng,
                          std::vector<int>& out_tokens, std::string& err);
+
+    // --dump-taps: add a host array to the parity dump of the first prefill (no-op without --dump-taps).
+    // nc_main writes the last-position logits and the greedy token ids with these.
+    void dump_tap_f32(const std::string& name, const float* data, const std::vector<int64_t>& shape, int first_pos);
+    void dump_tap_i32(const std::string& name, const int32_t* data, const std::vector<int64_t>& shape, int first_pos);
 
     const NcConfig& config() const { return cfg_; }
     const NcPlacementSummary& placement() const { return placement_; }

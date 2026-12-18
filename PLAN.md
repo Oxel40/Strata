@@ -243,6 +243,112 @@ finish before M4. Every milestone that changes numerics passes the CLAUDE.md lay
 - **Done when** the real model loads on the 7800 XT within the budgets in 1.7, and the tiny model loads in all three
   implementations.
 
+**Result, 2026-12-18: done.** Machine: the 7800 XT box in CLAUDE.md (ROCm 10.2.0, `HIP_VISIBLE_DEVICES=0`), factory
+paused. Code: base `dae029a7e` plus the M1 commit. Dumps are under `strata-nano/dumps/`.
+
+*Checkpoint.* `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `734979ee6f2e51b194a223139ce58b00f7a6dde2` is in
+`strata-nano/official/`: 4 shards, 63.29 GB, 60,861 tensors. `hf cache verify` checked all 10 files in the repo, and they
+match. By dtype: BF16 13.49 GB, U8 (MXFP4 experts plus E8M0 scales) 49.63 GB, F32 (`qscale_weight`, router biases)
+0.16 GB.
+
+*Real model on the 7800 XT* (`strata-nemochonk --model official --prompt "The capital of France is" --gen 24
+--ctx 4096 --expert-profile off --tensor-table ...`):
+
+| | Measured | 1.7 estimate |
+|---|---:|---:|
+| Load (warm page cache) | 19.2 s | |
+| Dense weights in VRAM (tensor table, VRAM-only rows) | 7.81 GiB (8.39 GB); the engine reports dense = 8.08 GiB | about 7.2 GB |
+| Experts in VRAM | 2,240 / 14,336 (80 per MoE, 15.6 %), 6.97 GiB at MXFP4 | 6.5–9 GB |
+| KV + scratch, ctx 4096 | 0.11 GiB | |
+| GPU memory in use after load (`cudaMemGetInfo`) | 15.57 of 15.98 GiB | 16 GB |
+| Host RSS (embedding 1.5 GiB + host experts 44.6 GiB) | 46.5 GiB (VmHWM 48.8 GB) | 29–31 GB at 3.3 bpw |
+| Output | " Paris. It is the largest city in France and one of the most visited cities in the world. …" | |
+| Speed (MXFP4, no profile; not a benchmark) | pp 26 tok/s (6 tokens), tg 32 tok/s, VRAM expert hits 18 % | |
+
+The model fits. RAM is above the 1.7 figure because the experts are still MXFP4 (4.25 bpw, not 3.3). It fits in
+64 GB with 58 GB available. Dense is 1.2 GB over the estimate. The reason: the engine keeps the 104 `qscale`
+linears (2.30 GiB) as BF16 after the E4M3 round trip, while 1.7 assumed FP8-B32. E4M3 × a power-of-two scale is
+exact in BF16, so FP8-B32 storage would give the same numbers and save about 1.1 GiB of VRAM (about 350 more expert
+slots). That is for M4. The tensor table is `dumps/official/tensors.tsv`, one row per checkpoint tensor:
+
+| Placement | Tensors | Size |
+|---|---:|---:|
+| VRAM only | 1,055 | 7.81 GiB |
+| VRAM + RAM (experts in a VRAM slot keep a host copy for LRU promotion) | 8,960 | 6.97 GiB in each place |
+| RAM only (host experts, `tok_embeddings`) | 48,385 | 39.15 GiB |
+| applied at load (`qscale_weight`, folded into its weight) | 104 | |
+| not loaded (MTP layer, vision encoder: not used by this path) | 2,357 | 4.86 GiB |
+
+The biggest dense items are the GDP `wk` (1.69 GiB, 32 layers), `output` (1.50 GiB), GDP `wv` (0.84 GiB), the shared
+experts (1.31 GiB), and GDP `wq` (0.56 GiB).
+
+*Tiny NemoChonk* (`terminal/tools/nc_tiny_model.py`, pattern `M-*EME`, dim 1024, 32 experts, top-10, indexer top-64,
+seed 1234; `strata-nano/tiny-a`, 352 tensors, plus `tiny-a-gguf/tiny-a-bf16.gguf` from llama.cpp's converter). It
+loads and runs in all three: the engine (safetensors and GGUF), `terminal/ref/nemochonk_ref.py`, and llama.cpp
+`80ca635e1` (CPU, through `terminal/ref/llamacpp_ids.cpp`). Prompt ids `1,17,256,4000,3,99,1024,7` (sha256 of the id
+string `6932ab7b787cf6f5…`), 8 greedy tokens:
+
+| Comparison (`nc_compare.py`) | Result |
+|---|---|
+| reference without qscale vs llama.cpp (llama.cpp drops the scales, 1.5 item 7) | ALL GATES PASS: logits cos 0.9999966, KL 3.4e-6, greedy identical |
+| reference without qscale vs engine on the GGUF | ALL GATES PASS: KL 4.5e-6, greedy identical |
+| reference with qscale vs engine on the safetensors | every tap passes up to `blk.2.router_logits` (cos ≥ 0.99996, rel ≤ 6.5e-3). Then `blk.2.topk_ids` flips 1 row (pos 7, score gap 3.2e-4 > the 1e-4 tie gate), and that token's `routed_out` differs. Logits KL 9.9e-4, argmax and greedy identical |
+
+The reference is consistent with itself: one pass vs chunked prefill plus decode agree to about 2e-7 relative, with
+the indexer active (100 tokens, top-64).
+
+*Real model, first look (M2 work, reported here because it ran).* Reference vs engine on the prompt above (ids
+`1,2599,9056,1398,10188,1460`, sha256 `c23dba079b1a87ad…`), 4 greedy tokens. Dumps: `dumps/official/ref-capital`,
+`eng-capital`. Blocks 0–2 pass every tap (cos ≥ 0.999990, rel ≤ 4.3e-3), and so do the router logits of block 3
+(cos 0.9999998). Last-position KL is 5.3e-5, the argmax is the same, and the 4 greedy tokens are identical.
+**`nc_compare` fails**, first at `blk.4.topk_ids`: routing flips on near-ties with gaps of 1.3e-4 to 8.2e-4 (blocks 4,
+8, 12, 13). After them the hidden states drift to rel about 1–3e-2 (`final_h` cos 0.99994). The engine's error before
+the router is rel 3–4e-3, mostly from BF16 activations; the reference is fp32 throughout. So the 1e-4 tie gate is
+tighter than the engine's own precision allows. M2 must decide one of these: run the reference with
+`--rounding serve` (BF16 at the points where vLLM rounds) as the parity reference, or widen the gate to the measured
+router-key error. Do not hide the flips.
+
+*Engine changes:*
+- `--dump-taps DIR` writes the parity taps of the first prefill in the `nc-taps-1` format (`terminal/ref/nc_taps.py`),
+  plus `logits`, `tokens` and `greedy`.
+- `--tensor-table FILE` writes the TSV and prints totals, measured VRAM and RSS.
+- The old ad-hoc dumps (`embed.bin`, `block_NN_streams.bin`, `final_norm.bin`, `logits_top32.txt`,
+  `last_logits.bin`) are gone.
+
+*Checks:* `nc_unit_test` on the 7800 XT: `ALL UNIT TESTS: PASS`. `tools/check --jobs 16` (venv,
+`STRATA_CHECK_HIP_ARCHS=gfx1101`, git signing off through the environment): **passed** cmake-cpu, hip-compile,
+host-typecheck, host-test, host-build, docs, app-gate. **Failed**, all on the CLAUDE.md known list: snapshot 6,
+py-serve 1 (`test_telemetry_adl`), py-tools 4 (`test_qwen4_mtp_key_repair` 1, `test_setup_amd` 3), and py-tests 2
+(`test_archive_gaps`, `test_connections`). Also failed: py-tests 3 that are not on the list (`test_tui3` 1,
+`test_tui_stress_launch` 2). They send a real `GET /health` to the factory's server on 8080, which says
+`loaded: false` while the factory is paused (CLAUDE.md). **Not run:** cmake-metal, cuda-compile, py-optional. The new
+`terminal/tools/test_nc_compare.py` (7 tests, synthetic dumps) runs in py-tools and passes.
+
+*Hard-coded sizes:* none blocks a smaller model. The engine sizes everything from `params.json`. `n_blocks == 40` appears
+only in a 2-GPU split heuristic. The other fixed number that looked like a layer count is a matrix size in the cuBLAS
+warm-up.
+
+*1.5 item 7, settled:* `qscale = 2^ceil(log2(amax/448))` per 1×32 block. It matches 100 % on `layers.5.attention.wq`,
+`layers.1.ffn.ffn.w1`, `layers.5.shared_experts.w2` and `layers.5.attention.indexer.wq_b` (amax/scale in [225, 448]),
+so the scale can be recomputed from the BF16 weights.
+
+*Findings for later milestones:*
+1. **Tensor naming.** A MoE (`E`) is stored under its mixer's index (`layers.<mixer>.gate`, `.experts`,
+   `.shortcut_moe_reader`). `E` positions have no tensors, and a dense FFN (`-`) has its own index. The engine already
+   does this; the reference and the tiny-model writer follow it.
+2. **Streams precision.** vLLM keeps the 3 residual streams in BF16 (`residual_in_fp32: false`). The engine keeps them
+   in fp32. The reference's `--rounding serve` mode models BF16.
+3. **Activation quant in Mistral serving** (open; the user decides). In vLLM the 104 `qscale` linears are MXFP8: the
+   activations are also quantized dynamically to E4M3 per 1×32 block (`quantization.qdynamic_act`). Decision 3 covers
+   only the weights. The reference has `--act-mxfp8` to measure the effect; the engine does not do it.
+4. **Not emulated** in the reference or the engine: vLLM's fp8 KV cache and fp8 indexer keys.
+5. **Top-k ties.** Indexer scores are `relu(·)` sums and tie at exactly 0. `torch.topk` breaks ties in a way that
+   depends on the tensor size, so the reference uses a stable sort (lower index wins). The engine can pick differently
+   on such ties; `nc_compare` allows it only within the tie gate.
+6. **`nemochonk.eprof`.** With `--expert-profile auto` (the default), the engine writes this file into the model
+   directory. Use `--expert-profile off` for parity runs.
+7. **qscale storage.** The `qscale` linears in FP8-B32 instead of BF16: see above (M4).
+
 ### M2: Correct logits against the reference
 
 - Prompt set: 6 short prompts, 1 tool-call chat, 1 prompt of 2,600 tokens (indexer active), 1 Chinese, 1 code.
