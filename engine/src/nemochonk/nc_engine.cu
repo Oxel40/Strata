@@ -2430,8 +2430,8 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && g.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 32 && peer.active() && peer.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = (NC_HAVE_MXFP4_TC && T >= 32 && g.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_peer_g = (NC_HAVE_MXFP4_TC && T >= 32 && peer.active() && peer.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
             GpuGroupPacket* php = nullptr;
@@ -2636,7 +2636,7 @@ struct NcEngine::Impl {
                         peer.d_latent_in, p_grps, plan.n_peer_groups,
                         p_toks, p_wts, peer.d_moe_inter, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                        (T >= 32 && peer.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                        (NC_HAVE_MXFP4_TC && T >= 32 && peer.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
                 }
             }
             if (peer_direct_signal) {
@@ -2717,7 +2717,7 @@ struct NcEngine::Impl {
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (NC_HAVE_MXFP4_TC && T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
         }
 

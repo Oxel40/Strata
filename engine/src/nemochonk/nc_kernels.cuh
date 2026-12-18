@@ -19,6 +19,14 @@ namespace strata::nemochonk {
 bool nc_device_has_bf16_tc(int dev_id);
 bool nc_use_fp32_prefill(int dev_id);
 int  nc_device_sm_version(int dev_id);
+// The MXFP4 tensor-core grouped kernels (k_mxfp4_w1_tc_grouped / k_mxfp4_w2_tc_grouped, groups of up to 64 tokens) are
+// CUDA sm_80+ only. HIP reports compute capability 11.x on RDNA3, so a `sm_version >= 80` test alone would select
+// them there; HIP uses the plain grouped kernels (1..8 tokens per group) instead.
+#if defined(STRATA_USE_HIP)
+#define NC_HAVE_MXFP4_TC 0
+#else
+#define NC_HAVE_MXFP4_TC 1
+#endif
 
 inline void nc_check_cublas(cublasStatus_t st, const char* where) {
     if (st != CUBLAS_STATUS_SUCCESS) {

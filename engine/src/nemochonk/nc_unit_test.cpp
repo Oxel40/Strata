@@ -1685,6 +1685,10 @@ static bool test_gpu_sampling() {
 }
 
 static bool test_mxfp4_tc_grouped_parity() {
+    if (!NC_HAVE_MXFP4_TC) {
+        std::printf("[SKIP] MXFP4 Grouped WMMA TC: not built for HIP (the plain grouped kernels run instead)\n");
+        return true;
+    }
     if (!nc_device_has_bf16_tc(0)) {
         std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
         return true;
