@@ -153,8 +153,9 @@ ISTA's tools are public. So the quant here is *GSQ-RCO-style*, and it must not b
 
 ### 1.7 Fit estimate (arithmetic; measured against in M1)
 
-The table is for the target: experts at 3.3 bpw (milestone Q). The official checkpoint, which M1 loads, has MXFP4
-experts. Its budget is the second table, from the same arithmetic.
+The table is the budget: experts at 3.3 bpw (milestone Q). M1 checked it with a 3.29 bpw fit-test GGUF (§4 item 6,
+results under M1). The second table is for information only: it gives the same arithmetic for the official MXFP4
+checkpoint, which the engine loads too.
 
 | Item | Size |
 |---|---:|
@@ -167,7 +168,7 @@ experts. Its budget is the second table, from the same arithmetic.
 | VRAM left for experts (16 GB − dense − KV − about 1.5 GB runtime) | 6.5–9 GB, i.e. 2,500–3,400 experts (17–24 %) |
 | RAM for experts | about 29–31 GB, so it fits 64 GB with the OS |
 
-**Official checkpoint (MXFP4 experts, 4.25 bpw), what M1 loads:**
+**For information: the official checkpoint (MXFP4 experts, 4.25 bpw):**
 
 | Item | Size |
 |---|---:|
@@ -289,9 +290,32 @@ With that change:
 | Output | " Paris. It is the largest city in France and one of the most visited cities in the world. …" | |
 | Speed (MXFP4, no profile; not a benchmark) | pp 23 tok/s (6 tokens), tg 30 tok/s, VRAM expert hits 24 % | |
 
-Every line is within the 1.7 budget for the checkpoint that was loaded. The 3.3 bpw budget (RAM for experts
-29–31 GB, or 37.6 GB with LRU host copies) can only be checked once the Q quant exists. That check is part of Q3/M4.
-Available RAM before the load was 58 GB.
+Dense and the experts in VRAM are within 1.7. The RAM is above the 3.3 bpw budget because these experts are MXFP4.
+Available RAM before the load was 58 GB. The budget itself is checked with the fit test below.
+
+*1.7 budget check: the 3.29 bpw fit test* (§4 item 6). llama.cpp `80ca635e1` converted the official checkpoint to
+GGUF (`strata-nano/official-gguf/nano-mxfp4-bf16.gguf`, 58.0 GB, MXFP4 experts kept). Then `llama-quantize`
+requantized it from MXFP4:
+- experts: w1 (`ffn_up_exps`) Q3_K in all 28 MoE layers; w2 (`ffn_down_exps`) Q3_K in 18 layers and Q2_K in blocks
+  25–37
+- the 104 qscale linears: Q8_0
+- everything else: as converted
+
+The arguments are in `nano-builds/fit325-args.sh`. IQ3_XXS would need an importance matrix, and a fit test has none.
+The output is `nano-fit329.gguf`, 46.1 GB. Loaded with `--promote 0 --expert-profile off --ctx 4096`:
+
+| 1.7 line | Budget | Measured |
+|---|---:|---:|
+| Experts | 3.3 bpw, 2.62 MB per expert, 37.6 GB | **3.292 bpw, 2.589 MB, 37.12 GB** (34.57 GiB) |
+| Dense in VRAM | about 7.2 GB | **7.32 GB** (6.82 GiB; GGUF tensor sizes without `token_embd`); the engine reports 7.16 GiB with buffers |
+| VRAM left for experts | 6.5–9 GB, 2,500–3,400 experts (17–24 %) | **7.83 GiB (8.41 GB), 3,248 experts (116 per MoE, 22.7 %)** |
+| RAM for experts | about 29–31 GB | **26.74 GiB (28.7 GB)** |
+| Fits 64 GB with the OS | yes | **host RSS 28.6 GiB** (VmHWM 30.0 GB); GPU 15.57 of 15.98 GiB in use |
+| Output | | " Paris. It is the largest city in France and one of the most populous cities in Europe. …" |
+| Speed (not a benchmark) | | pp 33 tok/s (6 tokens), tg 28 tok/s, VRAM expert hits 23 % |
+
+**Every line of the 1.7 budget holds.** This GGUF is a fit test: its quality was not measured, and it is not the Q
+quant.
 
 The tensor table is `dumps/official/tensors-fp8.tsv`, one row per checkpoint tensor. The BF16 build's table is
 `tensors.tsv`.
@@ -329,7 +353,7 @@ the indexer active (100 tokens, top-64).
 **`nc_compare` fails**, first at `blk.4.topk_ids`: routing flips on near-ties with gaps of 1.3e-4 to 8.2e-4 (blocks 4,
 8, 12, 13). After them the hidden states drift to rel about 1–3e-2 (`final_h` cos 0.99994). The engine's error before
 the router is rel 3–4e-3, mostly from BF16 activations; the reference is fp32 throughout. So the 1e-4 tie gate is
-tighter than the engine's own precision allows. M2 must decide one of these: run the reference with
+tighter than the engine's own precision allows. Decided (§4 item 7): M2 uses the serve-mode reference. The options were: run the reference with
 `--rounding serve` (BF16 at the points where vLLM rounds) as the parity reference, or widen the gate to the measured
 router-key error. Do not hide the flips.
 With FP8-stored qscale linears (`eng-capital-fp8`), the first failure is `blk.8.topk_ids` (gap 1.27e-4). There are
@@ -369,7 +393,7 @@ so the scale can be recomputed from the BF16 weights.
    does this; the reference and the tiny-model writer follow it.
 2. **Streams precision.** vLLM keeps the 3 residual streams in BF16 (`residual_in_fp32: false`). The engine keeps them
    in fp32. The reference's `--rounding serve` mode models BF16.
-3. **Activation quant in Mistral serving** (open; the user decides). In vLLM the 104 `qscale` linears are MXFP8: the
+3. **Activation quant in Mistral serving** (decided: weights only, §4 item 8). In vLLM the 104 `qscale` linears are MXFP8: the
    activations are also quantized dynamically to E4M3 per 1×32 block (`quantization.qdynamic_act`). Decision 3 covers
    only the weights. The reference has `--act-mxfp8` to measure the effect; the engine does not do it.
 4. **Not emulated** in the reference or the engine: vLLM's fp8 KV cache and fp8 indexer keys.
@@ -460,3 +484,12 @@ so the scale can be recomputed from the BF16 weights.
 4. Model files: **the NVMe**, in `strata-nano/` only. Nothing else on the Windows partition is touched.
 5. RAM: **pause the software factory** with `~/factory/factory/pause.sh` (it unloads the model) before full-model
    runs, and `resume.sh` afterwards, unless the user paused it themselves. Our servers never use port 8080.
+6. M1's RAM budget (decided after M1's first loads): check the stated 1.7 budget (experts at 3.3 bpw, RAM for experts
+   29–31 GB) with a **3.25 bpw fit-test GGUF**. The official experts are requantized with llama.cpp (w1 Q3_K, w2 IQ3_XXS,
+   qscale linears Q8_0) and loaded with `--promote 0`. This is a fit test only: its quality is not judged, and it is
+   not the Q quant.
+7. M2's parity reference: **`nemochonk_ref.py --rounding serve`** (BF16 where Mistral's vLLM rounds), with the
+   CLAUDE.md gates unchanged. Remaining near-tie flips are reported. The fp32 reference stays available.
+8. Activations of the `qscale` linears: **weights only**. No MXFP8 activation quant in the engine. Its effect is measured
+   once with the reference's `--act-mxfp8` and recorded.
+9. The factory **stays paused through M2**. It is resumed when M2 is reported done.

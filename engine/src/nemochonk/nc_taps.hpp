@@ -5,6 +5,7 @@
 // writes the same names, and terminal/tools/nc_compare.py compares the two tap by tap.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -25,6 +26,11 @@ public:
         return !ec;
     }
     bool active() const { return !dir_.empty(); }
+    // Keep only rows at token position >= pos (--dump-rows N: the last N prompt positions). `tokens`, `greedy` and
+    // `logits` are always written whole. A later call for the same tap appends its rows when they continue it
+    // (prefill chunks), and otherwise replaces it.
+    void set_keep_from(int pos) { keep_from_ = pos; }
+    int keep_from() const { return keep_from_; }
 
     void put_f32(const std::string& name, const float* data, const std::vector<int64_t>& shape, int first_pos) {
         write(name, "f32", data, sizeof(float), shape, first_pos);
@@ -41,13 +47,29 @@ private:
     };
 
     void write(const std::string& name, const char* dtype, const void* data, size_t elem,
-               const std::vector<int64_t>& shape, int first_pos) {
-        if (!active()) return;
-        size_t n = 1;
-        for (int64_t s : shape) n *= (size_t)s;
-        std::ofstream ofs(dir_ + "/" + name + ".bin", std::ios::binary);
-        ofs.write(reinterpret_cast<const char*>(data), (std::streamsize)(n * elem));
-        entries_[name] = Entry{dtype, shape, first_pos};
+               std::vector<int64_t> shape, int first_pos) {
+        if (!active() || shape.empty()) return;
+        size_t row = 1;
+        for (size_t i = 1; i < shape.size(); ++i) row *= (size_t)shape[i];
+        int64_t r0 = 0;
+        const bool whole = (name == "tokens" || name == "greedy" || name == "logits");
+        if (!whole && first_pos < keep_from_) r0 = std::min<int64_t>(shape[0], (int64_t)keep_from_ - first_pos);
+        if (r0 >= shape[0]) return;
+        const int pos0 = first_pos + (int)r0;
+        const int64_t nrows = shape[0] - r0;
+        const char* src = reinterpret_cast<const char*>(data) + (size_t)r0 * row * elem;
+        auto it = entries_.find(name);
+        const bool append = it != entries_.end() && it->second.dtype == dtype && it->second.shape.size() == shape.size() &&
+                            std::equal(shape.begin() + 1, shape.end(), it->second.shape.begin() + 1) &&
+                            it->second.first_pos + it->second.shape[0] == pos0;
+        std::ofstream ofs(dir_ + "/" + name + ".bin", std::ios::binary | (append ? std::ios::app : std::ios::trunc));
+        ofs.write(src, (std::streamsize)((size_t)nrows * row * elem));
+        if (append) {
+            it->second.shape[0] += nrows;
+        } else {
+            shape[0] = nrows;
+            entries_[name] = Entry{dtype, shape, pos0};
+        }
         write_manifest();
     }
 
@@ -70,6 +92,7 @@ private:
 
     std::string dir_;
     std::string meta_;
+    int keep_from_ = 0;
     std::map<std::string, Entry> entries_;
 };
 

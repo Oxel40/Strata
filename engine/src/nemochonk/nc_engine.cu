@@ -1036,6 +1036,13 @@ struct NcEngine::Impl {
                          where == "unused" ? " (in the files, not loaded)" : (where.find('+') != std::string::npos ? " (in each place)" : ""));
         std::fprintf(stderr, "[nc]   checkpoint tensors in VRAM: %.2f GiB, in RAM: %.2f GiB, unused: %zu tensors (%.2f GiB)\n",
                      vram / gib, ram / gib, unused_n, unused_b / gib);
+        print_measured_memory();
+        return true;
+    }
+
+    // VRAM in use per GPU (cudaMemGetInfo) and the process's RSS / peak RSS; with --tensor-table, also for GGUF.
+    void print_measured_memory() const {
+        const double gib = 1024.0 * 1024.0 * 1024.0;
         for (const auto& g : gpus) {
             size_t fr = 0, tot = 0;
             cudaSetDevice(g.dev_id);
@@ -1046,7 +1053,6 @@ struct NcEngine::Impl {
         std::ifstream ps("/proc/self/status");
         for (std::string line; std::getline(ps, line);)
             if (line.rfind("VmRSS:", 0) == 0 || line.rfind("VmHWM:", 0) == 0) std::fprintf(stderr, "[nc]   measured host %s\n", line.c_str());
-        return true;
     }
 
     static std::string qscale_name(const std::string& weight_name) {
@@ -4047,8 +4053,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     reset_state();
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (!opts.tensor_table_path.empty() && !impl_->is_gguf) {
-        if (!impl_->write_tensor_table(opts.tensor_table_path, err)) return false;
+    if (!opts.tensor_table_path.empty()) {
+        if (impl_->is_gguf) {
+            std::fprintf(stderr, "[nc] --tensor-table: the per-tensor table is for Safetensors checkpoints; measured memory:\n");
+            impl_->print_measured_memory();
+        } else if (!impl_->write_tensor_table(opts.tensor_table_path, err)) {
+            return false;
+        }
     }
     if (!opts.quiet) {
         std::fprintf(stderr, "[nc] Loaded in %.2fs | CPU=%d thr (mxfp4=%s, sk=%s) | FP8=%d KQ_lin=%d KQ_exp=%d SK=%d | P2P=%d | overlap=%d | promote=%d | MTP=%d | eprof=%d | kv=%s | chunk=%d\n",
@@ -4404,6 +4415,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     }
 
     const bool do_dump = !opts_.dump_taps_dir.empty() && !impl_->taps_dumped;
+    if (do_dump) {
+        if (!impl_->taps.active()) impl_->taps.open(opts_.dump_taps_dir, "{\"impl\": \"strata-nemochonk\"}");
+        impl_->taps.set_keep_from(opts_.dump_rows > 0 ? cur_pos_ + T - opts_.dump_rows : 0);
+    }
     int done = 0;
     while (done < T) {
         int chunk = std::min(T - done, opts_.max_chunk);
@@ -4440,13 +4455,13 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
 
-        // Parity taps (nc-taps-1, names as in terminal/ref/nc_taps.py) for the first chunk of the first prefill.
-        const bool tap = do_dump && done == 0;
+        // Parity taps (nc-taps-1, names as in terminal/ref/nc_taps.py) of the first prefill, every chunk that has rows
+        // at or after the --dump-rows window.
+        const bool tap = do_dump && cur_pos_ + chunk > impl_->taps.keep_from();
         const int tap_pos = cur_pos_;
         const std::vector<int64_t> tap_h = {(int64_t)chunk, (int64_t)H};
         const std::vector<int64_t> tap_s = {(int64_t)chunk, (int64_t)R, (int64_t)H};
         if (tap) {
-            if (!impl_->taps.active()) impl_->taps.open(opts_.dump_taps_dir, "{\"impl\": \"strata-nemochonk\"}");
             impl_->tap_bf16(0, "embd", g0.d_emb_in, tap_h, tap_pos);
         }
 

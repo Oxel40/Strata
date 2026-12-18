@@ -143,7 +143,9 @@ void print_usage() {
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Write the parity taps of the first prefill (nc-taps-1; terminal/tools/nc_compare.py)\n"
+        "  --dump-rows N          With --dump-taps: keep only the last N prompt positions (all prefill chunks are tapped)\n"
         "  --tensor-table FILE    Write a TSV of every checkpoint tensor and where it was loaded (VRAM / RAM)\n"
+        "  --tokenize IN OUT      Tokenize hex-encoded texts (one per line in IN) to ids in OUT, then exit (needs only tekken.json)\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
         "  --tg N                 Decode tokens for --bench (default: 128)\n"
@@ -521,7 +523,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
+    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path, tokenize_in, tokenize_out;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -602,6 +604,8 @@ int main(int argc, char** argv) {
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
         else if (a == "--dump-taps") opts.dump_taps_dir = nx();
         else if (a == "--tensor-table") opts.tensor_table_path = nx();
+        else if (a == "--dump-rows") opts.dump_rows = std::atoi(nx().c_str());
+        else if (a == "--tokenize") { tokenize_in = nx(); tokenize_out = nx(); }
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
@@ -614,6 +618,26 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (do_info) return run_info(opts.model_dir);
+    if (!tokenize_in.empty()) {
+        // --tokenize IN OUT: IN has one hex-encoded UTF-8 text per line; OUT gets the plain (no BOS) token ids of each,
+        // space-separated, one line per text. For the tokenizer comparison with mistral_common (PLAN.md M2).
+        TekkenTokenizer tk;
+        std::string terr;
+        if (!tk.load_auto(opts.model_dir, terr)) { std::fprintf(stderr, "ERROR loading tokenizer: %s\n", terr.c_str()); return 1; }
+        std::ifstream in(tokenize_in);
+        std::ofstream outf(tokenize_out);
+        if (!in || !outf) { std::fprintf(stderr, "ERROR: --tokenize cannot open %s or %s\n", tokenize_in.c_str(), tokenize_out.c_str()); return 1; }
+        size_t n = 0;
+        for (std::string line; std::getline(in, line); ++n) {
+            std::string text;
+            for (size_t i = 0; i + 1 < line.size(); i += 2) text.push_back((char)std::stoi(line.substr(i, 2), nullptr, 16));
+            const auto ids = tk.encode_plain(text);
+            for (size_t i = 0; i < ids.size(); ++i) outf << (i ? " " : "") << ids[i];
+            outf << "\n";
+        }
+        std::fprintf(stderr, "[nc] tokenized %zu texts -> %s\n", n, tokenize_out.c_str());
+        return 0;
+    }
 
     if (num_gpus_flag > 0 && !explicit_gpu_ids) {
         opts.gpu_ids.clear();
