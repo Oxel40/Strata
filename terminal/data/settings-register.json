@@ -88564,6 +88564,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TEST_MMPROJ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_unit_test.cpp",
+     "line": 1841,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "research",
+   "owner": "nemochonk",
+   "note": "[reviewed] Test hook of the NemoChonk unit test (nc_unit_test): a path to an mmproj GGUF runs the live vision-encoder test; unset, it is skipped. Not read by strata-nemochonk.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TEST_PAGEABLE",
    "backends": [
     "cuda-hip",
