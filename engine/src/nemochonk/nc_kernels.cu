@@ -6,6 +6,7 @@
 #include <mma.h>
 #endif
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
