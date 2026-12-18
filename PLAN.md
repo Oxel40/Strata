@@ -151,7 +151,10 @@ ISTA's tools are public. So the quant here is *GSQ-RCO-style*, and it must not b
   by measured sensitivity (output KL against the reference when that one tensor group is quantized).
 - The source for the experts is the MXFP4 weights (exact). The dense part is not re-quantized below 8 bits (see 1.7).
 
-### 1.7 Fit estimate (arithmetic, not measured)
+### 1.7 Fit estimate (arithmetic; measured against in M1)
+
+The table is for the target: experts at 3.3 bpw (milestone Q). The official checkpoint, which M1 loads, has MXFP4
+experts. Its budget is the second table, from the same arithmetic.
 
 | Item | Size |
 |---|---:|
@@ -163,6 +166,19 @@ ISTA's tools are public. So the quant here is *GSQ-RCO-style*, and it must not b
 | Experts at 3.3 bpw | 2.62 MB per expert, 14,336 experts, 37.6 GB |
 | VRAM left for experts (16 GB − dense − KV − about 1.5 GB runtime) | 6.5–9 GB, i.e. 2,500–3,400 experts (17–24 %) |
 | RAM for experts | about 29–31 GB, so it fits 64 GB with the OS |
+
+**Official checkpoint (MXFP4 experts, 4.25 bpw), what M1 loads:**
+
+| Item | Size |
+|---|---:|
+| Dense in VRAM | about 7.2 GB, as above |
+| Experts at MXFP4 | 3,342,336 B per expert (w1, w2 at 1.5 MiB each, plus E8M0 scales), 14,336 experts, 47.9 GB |
+| VRAM left for experts | 6.5–9 GB, i.e. 1,950–2,690 experts (14–19 %) |
+| RAM for experts | 39–41 GB without host copies of the VRAM experts; 47.9 GB with them (LRU promotion keeps every expert in RAM) |
+| RAM in all (experts + 1.6 GB embedding) | 41–49.5 GB, so it fits 64 GB with the OS |
+
+The 3.3 bpw row "RAM for experts about 29–31 GB" also assumes no host copies. With LRU promotion on, it is 37.6 GB.
+M4 decides whether promotion stays on.
 
 Decode reads 10 × 28 = 280 experts per token (734 MB at 3.3 bpw). Whatever is not in VRAM runs on the CPU pool from
 RAM. How fast that is depends on the VRAM hit rate from M4 and on the CPU i-quant kernels. For comparison, #10138
@@ -252,35 +268,44 @@ match. By dtype: BF16 13.49 GB, U8 (MXFP4 experts plus E8M0 scales) 49.63 GB, F3
 0.16 GB.
 
 *Real model on the 7800 XT* (`strata-nemochonk --model official --prompt "The capital of France is" --gen 24
---ctx 4096 --expert-profile off --tensor-table ...`):
+--ctx 4096 --expert-profile off --tensor-table ...`). The first load (`14f726d55`) had 7.81 GiB (8.39 GB) of dense
+weights in VRAM, 1.2 GB over 1.7. The reason was that the engine kept the 104 `qscale` linears (2.30 GiB) as BF16
+after the E4M3 round trip, while 1.7 assumes FP8-B32. The engine now stores a BF16 weight whose qscale is a power of two
+as FP8-B32 (E4M3 byte + E8M0 block scale, `qscale_to_fp8`). These are the same values at half the size:
+- On the tiny model, all 31 float taps are bit-identical to the BF16 build.
+- The E4M3 encoder matches the device decoder on all 252 non-zero finite bytes and on 2 million random values.
 
-| | Measured | 1.7 estimate |
+With that change:
+
+| | Measured | Budget (1.7, MXFP4 table) |
 |---|---:|---:|
-| Load (warm page cache) | 19.2 s | |
-| Dense weights in VRAM (tensor table, VRAM-only rows) | 7.81 GiB (8.39 GB); the engine reports dense = 8.08 GiB | about 7.2 GB |
-| Experts in VRAM | 2,240 / 14,336 (80 per MoE, 15.6 %), 6.97 GiB at MXFP4 | 6.5–9 GB |
+| Load (warm page cache) | 15.3 s | |
+| Dense weights in VRAM (tensor table, VRAM-only rows) | **6.80 GiB (7.30 GB)**; the engine reports dense = 7.06 GiB with its buffers | about 7.2 GB |
+| Experts in VRAM | **2,548 / 14,336** (91 per MoE, 17.8 %), 7.93 GiB (8.51 GB) | 6.5–9 GB, 1,950–2,690 experts |
 | KV + scratch, ctx 4096 | 0.11 GiB | |
-| GPU memory in use after load (`cudaMemGetInfo`) | 15.57 of 15.98 GiB | 16 GB |
-| Host RSS (embedding 1.5 GiB + host experts 44.6 GiB) | 46.5 GiB (VmHWM 48.8 GB) | 29–31 GB at 3.3 bpw |
+| GPU memory in use after load (`cudaMemGetInfo`) | 15.59 of 15.98 GiB | 16 GB |
+| Host experts (all 14,336: LRU promotion keeps a host copy) | 44.62 GiB (47.9 GB) | 47.9 GB with host copies |
+| Host RSS (VmHWM) | 46.5 GiB (48.8 GB) | 41–49.5 GB in all |
 | Output | " Paris. It is the largest city in France and one of the most visited cities in the world. …" | |
-| Speed (MXFP4, no profile; not a benchmark) | pp 26 tok/s (6 tokens), tg 32 tok/s, VRAM expert hits 18 % | |
+| Speed (MXFP4, no profile; not a benchmark) | pp 23 tok/s (6 tokens), tg 30 tok/s, VRAM expert hits 24 % | |
 
-The model fits. RAM is above the 1.7 figure because the experts are still MXFP4 (4.25 bpw, not 3.3). It fits in
-64 GB with 58 GB available. Dense is 1.2 GB over the estimate. The reason: the engine keeps the 104 `qscale`
-linears (2.30 GiB) as BF16 after the E4M3 round trip, while 1.7 assumed FP8-B32. E4M3 × a power-of-two scale is
-exact in BF16, so FP8-B32 storage would give the same numbers and save about 1.1 GiB of VRAM (about 350 more expert
-slots). That is for M4. The tensor table is `dumps/official/tensors.tsv`, one row per checkpoint tensor:
+Every line is within the 1.7 budget for the checkpoint that was loaded. The 3.3 bpw budget (RAM for experts
+29–31 GB, or 37.6 GB with LRU host copies) can only be checked once the Q quant exists. That check is part of Q3/M4.
+Available RAM before the load was 58 GB.
+
+The tensor table is `dumps/official/tensors-fp8.tsv`, one row per checkpoint tensor. The BF16 build's table is
+`tensors.tsv`.
 
 | Placement | Tensors | Size |
 |---|---:|---:|
-| VRAM only | 1,055 | 7.81 GiB |
-| VRAM + RAM (experts in a VRAM slot keep a host copy for LRU promotion) | 8,960 | 6.97 GiB in each place |
-| RAM only (host experts, `tok_embeddings`) | 48,385 | 39.15 GiB |
-| applied at load (`qscale_weight`, folded into its weight) | 104 | |
+| VRAM only | 1,055 | 6.80 GiB |
+| VRAM + RAM (experts in a VRAM slot keep a host copy for LRU promotion) | 10,192 | 7.93 GiB in each place |
+| RAM only (host experts, `tok_embeddings`) | 47,153 | 38.19 GiB |
+| applied at load (`qscale_weight`, as the E8M0 scales of its FP8 weight) | 104 | |
 | not loaded (MTP layer, vision encoder: not used by this path) | 2,357 | 4.86 GiB |
 
-The biggest dense items are the GDP `wk` (1.69 GiB, 32 layers), `output` (1.50 GiB), GDP `wv` (0.84 GiB), the shared
-experts (1.31 GiB), and GDP `wq` (0.56 GiB).
+The biggest dense items are the GDP `wk` (1.69 GiB, 32 layers), `output` (1.50 GiB), GDP `wv` (0.84 GiB), and GDP
+`wq` (0.56 GiB), all BF16. They have no qscale. The shared experts take 0.66 GiB in FP8-B32.
 
 *Tiny NemoChonk* (`terminal/tools/nc_tiny_model.py`, pattern `M-*EME`, dim 1024, 32 experts, top-10, indexer top-64,
 seed 1234; `strata-nano/tiny-a`, 352 tensors, plus `tiny-a-gguf/tiny-a-bf16.gguf` from llama.cpp's converter). It
@@ -307,11 +332,17 @@ the router is rel 3–4e-3, mostly from BF16 activations; the reference is fp32 
 tighter than the engine's own precision allows. M2 must decide one of these: run the reference with
 `--rounding serve` (BF16 at the points where vLLM rounds) as the parity reference, or widen the gate to the measured
 router-key error. Do not hide the flips.
+With FP8-stored qscale linears (`eng-capital-fp8`), the first failure is `blk.8.topk_ids` (gap 1.27e-4). There are
+6 flips (blocks 8, 27, 28, 33, 34, 37; gaps 1.1e-4 to 3.0e-3), and `final_h` has cos 0.99987. Last-position KL is 1.0e-3,
+with the same argmax and the same 4 greedy tokens. Engine vs engine (BF16 vs FP8 storage), the 24 greedy tokens are
+identical and the KL is 1.0e-3. Which flips land on the last position decides this KL, so a single 6-token prompt says
+little. The M2 prompt set is needed for a real number.
 
 *Engine changes:*
 - `--dump-taps DIR` writes the parity taps of the first prefill in the `nc-taps-1` format (`terminal/ref/nc_taps.py`),
   plus `logits`, `tokens` and `greedy`.
 - `--tensor-table FILE` writes the TSV and prints totals, measured VRAM and RSS.
+- BF16 weights with a power-of-two `qscale_weight` are stored as FP8-B32 (see above).
 - The old ad-hoc dumps (`embed.bin`, `block_NN_streams.bin`, `final_norm.bin`, `logits_top32.txt`,
   `last_logits.bin`) are gone.
 
@@ -347,7 +378,10 @@ so the scale can be recomputed from the BF16 weights.
    on such ties; `nc_compare` allows it only within the tie gate.
 6. **`nemochonk.eprof`.** With `--expert-profile auto` (the default), the engine writes this file into the model
    directory. Use `--expert-profile off` for parity runs.
-7. **qscale storage.** The `qscale` linears in FP8-B32 instead of BF16: see above (M4).
+7. **qscale storage.** Done in M1: the `qscale` linears are stored as FP8-B32 (see above). With M ≤ 6 rows they run
+   through the FP8 GEMV, whose accumulation order differs from the BF16 GEMM. On the real model that changes the
+   taps from `blk.0.ffn_out` on by rel 6e-5, which is below the gates. Longer inputs dequantize to the same BF16 values
+   as before.
 
 ### M2: Correct logits against the reference
 

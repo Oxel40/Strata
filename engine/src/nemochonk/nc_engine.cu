@@ -72,6 +72,21 @@ static inline float host_e4m3fn_roundtrip(float x) {
     return r;
 }
 
+// Encode a value already on the E4M3FN grid (host_e4m3fn_roundtrip's output, |x| <= 448) as its OCP E4M3FN byte.
+static inline uint8_t host_e4m3fn_encode(float q) {
+    if (q == 0.0f) return 0;
+    const uint8_t sign = (q < 0.0f) ? 0x80u : 0u;
+    const float a = std::fabs(q);
+    if (a < 0.015625f) {                                   // subnormal: m * 2^-9, m in 1..7
+        return (uint8_t)(sign | (uint8_t)std::lrint(a * 512.0f));
+    }
+    int e = 0;
+    const float fr = std::frexp(a, &e);                    // a = fr * 2^e, fr in [0.5, 1)
+    const int ebits = e - 1 + 7;                           // biased exponent, 1..15
+    const int m = (int)std::lrint((fr * 2.0f - 1.0f) * 8.0f);
+    return (uint8_t)(sign | (uint8_t)(ebits << 3) | (uint8_t)m);
+}
+
 struct ExpertBytes {
     size_t w1_packed = 0; // 16-byte aligned slot stride for w1
     size_t w1_scale  = 0; // MXFP4 w1 scales (0 for K-quant)
@@ -1049,6 +1064,43 @@ struct NcEngine::Impl {
         return st.find(base + ".qscale_weight");
     }
 
+    // A BF16 weight with a power-of-two `qscale_weight` per 1x32 block (all of Nano's 104) is E4M3 x scale after the
+    // round trip, so it is stored as FP8-B32 (1 byte + 1/32 byte per weight instead of 2): the same values, half the
+    // VRAM. Returns false in `ok` (and leaves the outputs alone) when a scale is not a power of two or K % 32 != 0.
+    bool qscale_to_fp8(const std::string& weight_name, int N, int K, const uint16_t* w_bf16,
+                       uint8_t* fp8, uint8_t* e8m0, bool& ok, std::string& err) {
+        ok = false;
+        if ((K & 31) != 0) return true;
+        const TensorLoc* sloc = find_qscale_tensor(weight_name);
+        if (!sloc || sloc->dtype != "F32") return true;
+        const int bpr = K / 32;
+        const size_t s_elems = (size_t)N * (size_t)bpr;
+        std::vector<float> scales(s_elems);
+        if (!st.read_into(*sloc, scales.data(), s_elems * sizeof(float), err)) return false;
+        for (size_t i = 0; i < s_elems; ++i) {
+            const float sc = scales[i];
+            if (sc == 0.0f) { e8m0[i] = 0; continue; }
+            uint32_t bits;
+            std::memcpy(&bits, &sc, 4);
+            if (sc < 0.0f || (bits & 0x7FFFFFu) != 0 || ((bits >> 23) & 0xFFu) == 0 || ((bits >> 23) & 0xFFu) == 0xFFu)
+                return true;                                   // not a normal power of two: keep BF16
+            e8m0[i] = (uint8_t)((bits >> 23) & 0xFFu);
+        }
+        for (int r = 0; r < N; ++r) {
+            for (int blk = 0; blk < bpr; ++blk) {
+                const size_t si = (size_t)r * (size_t)bpr + (size_t)blk;
+                const float sc = scales[si];
+                const size_t o = (size_t)r * (size_t)K + (size_t)blk * 32;
+                if (sc == 0.0f) { std::memset(fp8 + o, 0, 32); continue; }
+                const float inv = 1.0f / sc;
+                for (int j = 0; j < 32; ++j)
+                    fp8[o + (size_t)j] = host_e4m3fn_encode(host_e4m3fn_roundtrip(host_bf16_to_f32(w_bf16[o + (size_t)j]) * inv));
+            }
+        }
+        ok = true;
+        return true;
+    }
+
     bool apply_qscale_if_present(const std::string& weight_name, int N, int K, uint16_t* w_bf16, std::string& err) {
         if ((K & 31) != 0) return true;
         const TensorLoc* sloc = find_qscale_tensor(weight_name);
@@ -1100,6 +1152,26 @@ struct NcEngine::Impl {
                 const size_t elems = (size_t)N * (size_t)K;
                 std::vector<uint16_t> buf(elems);
                 if (!st.read_bf16(weight_name, buf.data(), elems, err)) return false;
+                {
+                    std::vector<uint8_t> f8(elems), sc(elems / 32);
+                    bool ok = false;
+                    if (!qscale_to_fp8(weight_name, N, K, buf.data(), f8.data(), sc.data(), ok, err)) return false;
+                    if (ok) {
+                        out.qtype = NcQuantType::FP8_B32;
+                        out.is_fp8 = true;
+                        fp8_linear_count++;
+                        if (track_prefill_deq) g.max_fp8_elems = std::max(g.max_fp8_elems, elems);
+                        place(weight_name, "VRAM", elems + elems / 32, "E4M3 x qscale, stored FP8-B32");
+                        place(qscale_name(weight_name), "applied", 0, "the E8M0 scales of the FP8 weight");
+                        out.fp8 = g.dev_alloc<uint8_t>(elems, err);
+                        if (!out.fp8) return false;
+                        NC_CUDA_CHECK(cudaMemcpy(out.fp8, f8.data(), elems, cudaMemcpyHostToDevice));
+                        out.e8m0 = g.dev_alloc<uint8_t>(elems / 32, err);
+                        if (!out.e8m0) return false;
+                        NC_CUDA_CHECK(cudaMemcpy(out.e8m0, sc.data(), elems / 32, cudaMemcpyHostToDevice));
+                        return true;
+                    }
+                }
                 if (!apply_qscale_if_present(weight_name, N, K, buf.data(), err)) return false;
                 place(weight_name, "VRAM", elems * 2, "bf16, E4M3 round trip at load");
                 place(qscale_name(weight_name), "applied", 0, "folded into the weight");
@@ -1186,6 +1258,43 @@ struct NcEngine::Impl {
         g.max_linear_io    = std::max(g.max_linear_io, (size_t)(total_N + K));
 
         if (is_bf16) {
+            bool all_qs = true;
+            for (const auto& it : items) all_qs = all_qs && find_qscale_tensor(it.first) != nullptr;
+            if (all_qs) {                                       // every item E4M3 x pow2 qscale: one FP8-B32 matrix
+                const size_t total = (size_t)total_N * (size_t)K;
+                std::vector<uint8_t> f8(total), sc(total / 32);
+                bool all_ok = true;
+                size_t ro = 0;
+                for (const auto& it : items) {
+                    const size_t elems = (size_t)it.second * (size_t)K;
+                    std::vector<uint16_t> one(elems);
+                    if (!st.read_bf16(it.first, one.data(), elems, err)) return false;
+                    bool ok = false;
+                    if (!qscale_to_fp8(it.first, it.second, K, one.data(), f8.data() + ro * (size_t)K,
+                                       sc.data() + ro * (size_t)(K / 32), ok, err)) return false;
+                    if (!ok) { all_ok = false; break; }
+                    ro += (size_t)it.second;
+                }
+                if (all_ok) {
+                    out.qtype = NcQuantType::FP8_B32;
+                    out.is_fp8 = true;
+                    fp8_linear_count += (int)items.size();
+                    g.max_fp8_elems = std::max(g.max_fp8_elems, total);
+                    for (const auto& it : items) {
+                        const size_t elems = (size_t)it.second * (size_t)K;
+                        place(it.first, "VRAM", elems + elems / 32, "E4M3 x qscale, stored FP8-B32 (stacked)");
+                        place(qscale_name(it.first), "applied", 0, "the E8M0 scales of the FP8 weight");
+                    }
+                    out.fp8 = g.dev_alloc<uint8_t>(total, err);
+                    if (!out.fp8) return false;
+                    NC_CUDA_CHECK(cudaMemcpy(out.fp8, f8.data(), total, cudaMemcpyHostToDevice));
+                    out.e8m0 = g.dev_alloc<uint8_t>(total / 32, err);
+                    if (!out.e8m0) return false;
+                    NC_CUDA_CHECK(cudaMemcpy(out.e8m0, sc.data(), total / 32, cudaMemcpyHostToDevice));
+                    stacked = true;
+                    return true;
+                }
+            }
             std::vector<uint16_t> buf((size_t)total_N * (size_t)K);
             size_t row_off = 0;
             for (const auto& it : items) {
