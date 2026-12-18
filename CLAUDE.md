@@ -1,0 +1,135 @@
+# CLAUDE.md
+
+Read [AGENTS.md](AGENTS.md) and [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) first. This file adds what is
+specific to this fork and this machine. Current work: Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview), see
+[PLAN.md](PLAN.md).
+
+## This machine
+
+| Part | What |
+|---|---|
+| CPU | AMD Ryzen 7 7700X, 8 cores / 16 threads, Zen 4 (AVX2, AVX-512 incl. BF16) |
+| RAM | 64 GB DDR5 |
+| GPU | AMD Radeon RX 7800 XT, 16 GB, RDNA3, **gfx1101**, wave32 |
+| Disk | `/` Samsung 870 EVO SATA SSD (about 0.5 GB/s), 105 GB free on 2026-12-18. Model files go on the Kingston NVMe, see below |
+| OS / ROCm | Arch Linux, ROCm 10.2.0 in `/opt/rocm` (`hipcc`, `rocminfo`), cmake, ninja, Node, torch 2.15 |
+
+- There is no NVIDIA card here. `cuda-compile` reports "not run". Do not claim CUDA results.
+- Build every HIP target for `gfx1101`. Upstream presets and PRs often list only `gfx1100;gfx1201`.
+- **The 7700X's iGPU is visible to HIP as device 1** (512 MB, not in the build's targets). Run GPU programs and tests with
+  `HIP_VISIBLE_DEVICES=0`. Without it, nc_unit_test runs its peer test against the iGPU and fails.
+- 64 GB RAM is the hard limit: experts in RAM + dense copy + OS must fit. Check `free -g` before a big run.
+- **RAM is usually taken by the user's software factory** (`~/factory`). It uses a Strata server
+  (`~/Documents/gits/Strata/source/terminal`, `strata.py serve --profile strata-iq3_s.json`, listening on
+  `0.0.0.0:8080`). The server loads Qwen3.8-Flash-Next IQ3_S into an engine process (about 51 GB) on demand.
+  - Pause: `~/factory/factory/pause.sh`. It waits for the running agent to stop (up to `PAUSE_ACK_S`), then POSTs
+    `http://127.0.0.1:8080/unload?wait=1`, and the engine exits. It prints `paused (...); Strata is unloaded` when
+    done. The pause holds across loop restarts.
+  - Resume: `~/factory/factory/resume.sh`. The loop continues within 5 s and reloads the model on its first
+    request (about 95 s).
+  - State: `~/.local/state/factory/pause` (pause requested), `paused` (acknowledged), log in `factory.log`.
+  - Rules: check with `free -g` that the RAM is actually free before a full-model run. **Never send a request to
+    port 8080**: any request reloads the 51 GB model. Use another port for our servers (e.g. 8091). If the factory
+    was already paused by the user when we started, leave it paused, and ask before running `resume.sh`. Do not kill
+    the server or the engine, and do not stop anything else you did not start.
+  - The user said (2026-12-18) that for now it is fine to pause the factory and use the whole machine.
+- **Model files** (checkpoint 63.3 GB, quants about 38 GB, dumps) go in **one new folder on the Kingston NVMe**:
+  `/run/media/erik/7092D9D692D9A0C0/strata-nano/`. That partition is the **Windows install** (NTFS, mounted with
+  ntfs3; it holds `hiberfil.sys` and `pagefile.sys`). Only create and change files inside `strata-nano/`. Never
+  touch, move or delete anything else there. If the mount is read-only or missing (for example after Windows
+  hibernated or used Fast Startup), stop and tell the user. Do not force a mount or run `ntfsfix`. Check
+  `df -h` before a download.
+- `/mnt/Small SSD` (Kingston 120 GB, 25 GB free) and the HDDs are not for model files.
+
+## Repo layout (differs from AGENTS.md)
+
+AGENTS.md says `src/`, `include/`, `serve/`, `strata.py`. In this checkout they are under `engine/`
+(`engine/src`, `engine/include/strata`, `engine/metal`, `engine/sycl`) and `terminal/` (`terminal/serve`,
+`terminal/strata.py`, `terminal/strata_cli`, `terminal/strata_control`, `terminal/setup.py`).
+
+Remotes: `origin` = Oxel40/Strata (this fork), `upstream` = Niko1221/Strata. Work branch: `nano/base`.
+Commit locally without signing while iterating (the user asked; signing goes through 1Password, which is often not
+reachable): `git -c commit.gpgsign=false commit ...`. Do not change git config. Push only when asked.
+
+Build trees, the test venv and logs live outside the repo in `/home/erik/Documents/gits/Strata/nano-builds/`.
+
+## Build
+
+```sh
+# The full pre-merge check (what GitHub's "Checks" runs). Run this, not only the folder you changed.
+python tools/check                      # all steps
+python tools/check --list               # the steps
+python tools/check --only cmake-cpu,py-tools
+STRATA_CHECK_HIP_ARCHS=gfx1101 python tools/check --only hip-compile    # the main engine for this card
+
+# CPU engine + CTest (no GPU, no model): preset cpu-check in engine/CMakePresets.json
+cmake --preset cpu-check -S engine -B build-cpu && cmake --build build-cpu -j16 && ctest --test-dir build-cpu --output-on-failure
+
+# Main engine (Qwen) for this card (docs/AMD_HIP.md)
+cmake -S engine -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1101
+cmake --build build-hip --target strata -j16
+```
+
+The NemoChonk engine (`engine/src/nemochonk`, from upstream PR #10138 plus the HIP option from #10173) is a standalone
+CMake project. Checked on 2026-12-18 (M0): it builds, and `ALL UNIT TESTS: PASS` on the 7800 XT.
+
+```sh
+B=/home/erik/Documents/gits/Strata/nano-builds
+cmake -S engine/src/nemochonk -B $B/build-nc -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DNEMOCHONK_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1101
+ninja -C $B/build-nc -j16 strata-nemochonk nc_unit_test
+HIP_VISIBLE_DEVICES=0 $B/build-nc/nc_unit_test          # last line: ALL UNIT TESTS: PASS
+```
+
+HIP caveat: HIP reports compute capability 11.x on RDNA3, so any `sm_version >= 80` check in NemoChonk host code passes
+there. A path behind such a check must also work on HIP, or be gated with `NC_HAVE_MXFP4_TC` / `STRATA_USE_HIP`.
+`k_mxfp4_*_tc_grouped` was such a path; it was fixed in M0.
+
+## Test
+
+The system Python lacks the Terminal's packages. Use the venv
+(`/home/erik/Documents/gits/Strata/nano-builds/venv`, from `terminal/requirements.txt` + `requirements-dev.txt`) to
+run `tools/check` and pytest. Tests that make git commits in temporary repos fail under your global 1Password signing.
+For them, set `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false` (environment only).
+
+**Known failures on this machine, also on `main` eb6613fa6** (checked 2026-12-18, not caused by this work):
+`test_config_snapshot` (6 cases: r9700_linux / strix_halo_win), `test_setup_amd` (3: the real /opt/rocm and gfx1101 are
+seen), `test_archive_gaps` (1), `test_connections` (1, message text), `test_qwen4_mtp_key_repair` (1),
+`test_telemetry_adl` (1). A failure outside this list is new.
+
+```sh
+V=/home/erik/Documents/gits/Strata/nano-builds/venv/bin/python
+$V tools/check --jobs 16                          # whole check with the venv (STRATA_CHECK_HIP_ARCHS=gfx1101 for hip-compile)
+$V -m pytest terminal/tests/terminal              # Terminal and Control tests (AGENTS.md)
+python tools/check --only py-tests,py-serve,py-tools
+python terminal/tools/test_setup_<name>.py        # setup tests, no GPU, no downloads
+(cd app/host && npm test)                         # the app's UI tests
+python -m pytest terminal/tests/test_setup_nemochonk.py   # after M0 (file comes with #10138)
+```
+
+## Rule: every model change is checked against reference dumps, layer by layer
+
+A change to anything that touches model numerics needs this check: weight loading, a kernel, a quant, the router,
+attention, the expert cache, a HIP port, a default. "The output looks fine" does not count as a check.
+
+1. **Reference.** The fp32 reference (`terminal/ref/nemochonk_ref.py`, PLAN.md M1) on the same weights dumps named
+   tensors (taps) for a fixed prompt set. Taps: `embd`; per layer `attn_in` (after stream read + norm),
+   `mixer_out`, `streams` (after write), `ffn_in`, `moe_in` (shortcut read), `router_logits`, `topk_ids`,
+   `topk_w`, `moe_out`; then `final_h` and `logits`. The tap names follow llama.cpp's `cb()` names where one exists.
+   The engine writes the same taps under an env switch (e.g. `STRATA_NC_DUMP=dir`).
+2. **Compare** with `terminal/tools/nc_compare.py ref_dir engine_dir`, which prints one row per tap per layer and
+   names the **first** layer that fails. Fix that layer first. Later layers inherit its error.
+3. **Gates, same weights** (engine vs reference): cosine >= 0.9999 and relative L2 <= 1e-2 at every tap; `topk_ids`
+   identical except where the 10th and 11th scores are within 1e-4; last-position KL <= 1e-4; greedy tokens identical
+   for 64 tokens on every prompt (a near-tie flip is reported, not hidden).
+4. **Prompt set** includes one prompt over 2,048 tokens. Below that, the DSA indexer is never used
+   (`n_kv <= topk`), so a short-prompt pass says nothing about it.
+5. **Quantized weights** get two checks. The engine must match the reference run on the same quantized weights
+   (the gates in 3). Quality is measured separately against the BF16+MXFP4 reference (KL and top-1 agreement on a
+   fixed text set). Report both numbers.
+6. **The 104 `qscale_weight` linears** (MQA, indexer q_b, dense FFN, shared expert, MTP) are E4M3-rounded at load,
+   as in Mistral's serving path, in both the reference and the engine (decided 2026-12-18). llama.cpp keeps raw BF16,
+   so when comparing against llama.cpp, expect a small difference in these tensors.
+7. **Record** with every result: the commit, the dump directory, the prompt set's hash and the machine. No numbers you
+   did not produce. A finding from reading code is marked "unconfirmed static analysis".
