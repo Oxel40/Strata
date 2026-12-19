@@ -5,7 +5,8 @@
 
 The cells are those of ~/.cache/factory-steer/enginebench/bench.py (2026-12-01): `short` (a one-line coding request,
 400 tokens out, 3 reps), `4k` (13,500 chars of llama.cpp `src/*.cpp` + "Summarize ...", 256 out, 3 reps) and `32k`
-(108,000 chars, 256 out, 1 rep), each greedy and with the production sampler (T 1.0, top-p 0.95, top-k 20). A
+(108,000 chars, 256 out, 1 rep), plus the long-context cells `64k` and `128k` (216,000 / 440,000 chars, not run by
+default), each greedy and with the production sampler (T 1.0, top-p 0.95, top-k 20). A
 nonce line makes every prompt unique, so nothing comes from the prefix cache. Prefill and decode tok/s are the
 server's own `timings`. Never point it at port 8080.
 """
@@ -20,7 +21,9 @@ import sys
 import time
 import urllib.request
 
-CELLS = {"short": (0, 400, 3), "4k": (13500, 256, 3), "32k": (108000, 256, 1)}
+CELLS = {"short": (0, 400, 3), "4k": (13500, 256, 3), "32k": (108000, 256, 1),
+         # not factory cells: long-context checks (about 62K, 121K and 243K tokens; the server needs --ctx 131072 / 262144)
+         "64k": (216000, 256, 1), "128k": (440000, 256, 1), "256k": (880000, 256, 1)}
 SAMPLE_PROD = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
 
 

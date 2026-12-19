@@ -826,3 +826,15 @@ so the scale can be recomputed from the BF16 weights.
     Decode trace (rocprofv3, 512-token prompt): the GPU is busy 66 % of a step; about 1,090 launches per step leave
     16 % in sub-20 us gaps, and host waits (router, CPU experts) another 17 %. Fewer launches (fusion, graphs) are
     the next lever.
+    Long context (same build, `nc_speed_cells.py --cells 64k,128k,256k`, 1 rep each; speed only, output quality past
+    2,600 tokens is not checked against a reference): KV and indexer keys cost about 11 KiB per token of `--ctx`,
+    taken from the expert slots.
+
+    | --ctx | slots / MoE layer | prompt tokens | prompt tok/s T 0 / T 1 | decode tok/s T 0 / T 1 |
+    |---|---|---|---|---|
+    | 131,072 | 76 | 62,874 | 1,571 / 1,614 | 59.1 / 61.2 |
+    | 131,072 | 76 | 120,945 | 1,439 / 1,461 | 63.2 / 59.2 |
+    | 262,144 | 60 | 245,801 | 1,209 / 1,220 | 57.9 / 56.1 |
+
+    `--ctx 524288` loads with 29 slots per MoE layer (not timed); `--ctx 1048576` (the model's maximum) does not fit in
+    16 GB.
