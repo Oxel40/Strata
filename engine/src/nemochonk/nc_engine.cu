@@ -4928,6 +4928,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     depth = std::min(depth, std::min(5, std::max(0, opts_.max_ctx - cur_pos_ - 1))); // history holds up to 1 + 5 = 6 positions
     const bool have_lookup = (impl_->suffix_drafter && opts_.lookup_min_match > 0);
     if (opts_.max_chunk > 1) depth = std::min(depth, opts_.max_chunk - 1);
+    if (sp != nullptr && sp->temp > 0.0f && opts_.mtp_depth_sample > 0) depth = std::min(depth, opts_.mtp_depth_sample);
     int req_depth = depth;
     if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
         req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
