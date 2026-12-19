@@ -772,3 +772,17 @@ so the scale can be recomputed from the BF16 weights.
     layer comes from the official checkpoint (`--mtp-dir`).
 17. C1's rule-5 top-1 (98.17 % vs the floor's 98.24 %, 51 vs 49 misses) is accepted as counting noise. KL and p99 are
     below the floor.
+18. Default weights (2026-12-19, replaces item 14): **MXQ8**, `strata-nano/quant/qs-MXQ8.gguf` (53.39 GB): the official
+    MXFP4 experts untouched, every non-expert matrix Q8_0 (`q-dense-q8-args.sh`), from the qscale-patched BF16 GGUF.
+    Quality set vs the official weights: **KL 0.00253, p99 0.0256, top-1 97.80 %, PPL 3.538** (ref 3.537); C1 0.0303 /
+    0.283 / 92.69 % / 3.600. Speed over HTTP with MTP depth 2 (commit `fbee1bf9b`): prefill 4K 1,126 / 32K 1,066
+    tok/s, decode 4K 57.0 / 46.5 (T 0 / T 1), 32K 52.0 / 45.7; C1 1,266 / 1,181, 61.0 / 51.9, 58.1 / 48.1. Unsloth
+    publish the same recipe as UD-Q4_K_XL (53.38 GB, KL 0.0016 on their own texts against their UD-Q8_K_XL; their
+    UD-Q3_K_XL, 49.9 GB, KL 0.0081, UD-IQ3_XXS, 41.4 GB, KL 0.0418): on our set the recipe reads about 1.5x higher.
+19. MXQ8's rule-5 aggregate miss is accepted (2026-12-19). M2 prompts, references on the MXQ8 weights
+    (`dumps/q7/`, prompts sha256 `798d81dc…`, segs `c27a6276…`), `--promote 0`: engine mean KL 0.00244, p99 0.0220,
+    top-1 98.28 % against the floor's 0.00185, 0.0185, 98.38 %. Per tap with forced routing (`dumps/q7/taps`,
+    toolcall) **every gate passes**, so each block's own compute is at the BF16 level. Not caused by the new kernels
+    (the path before them: 0.00237) nor by Q8_0 rounding (an fp32 prefill GEMM: 0.00251). One run varies by about
+    +-0.0002: the engine on the official safetensors scores 0.00187-0.00197 (floor 0.00192), on the BF16 GGUF
+    0.00201-0.00231.

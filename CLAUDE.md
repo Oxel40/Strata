@@ -130,23 +130,31 @@ $B/venv-llama/bin/python $B/llama.cpp/convert_hf_to_gguf.py --mistral-format --o
 $B/llamacpp_ids $N/tiny-a-gguf/tiny-a-bf16.gguf 1,17,256 $N/dumps/x/llama 8        # built from terminal/ref/llamacpp_ids.cpp
 ```
 
-## Run Nano on this machine (decided 2026-12-19, PLAN.md decisions 14-16)
+## Run Nano on this machine (decided 2026-12-19, PLAN.md decisions 15, 16, 18, 19)
 
 ```sh
 N=/run/media/erik/7092D9D692D9A0C0/strata-nano; B=/home/erik/Documents/gits/Strata/nano-builds
-HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-C1-3.60.gguf \
+HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf \
   --mtp-dir $N/official --mtp-depth 2 --port 8091 --host 127.0.0.1 --ctx 32768
 ```
 
+- The default weights are **MXQ8** (53.39 GB): the official MXFP4 experts untouched and every non-expert matrix Q8_0
+  (the recipe of Unsloth's UD-Q4_K_XL). C1 (`qs-C1-3.60.gguf`, Q3_K experts) is smaller and about 10 % faster, with
+  12x the KL.
 - OpenAI-style `/v1/chat/completions` (reasoning, tool calls, streaming) and `/health`. Never use port 8080 (the
-  factory's server).
+  factory's server). `nano-builds/nano-serve.sh LOG` starts this (`NANO_MODEL=` for other weights) and
+  `nano-stop.sh` stops it; `terminal/tools/nc_speed_cells.py --port 8091` runs the factory's speed cells against it.
 - `--promote 3` (dynamic expert promotion) is the default. The engine reads and updates the expert profile
-  `qs-C1-3.60.gguf.eprof`, which was seeded from the calibration profile `quant/calib.eprof`.
-- Load: 5.35 GiB dense + 9.65 GiB experts in VRAM, 39.2 GiB of experts in RAM. Check `free -g` first.
-- Rebuild C1 from `official-gguf/nano-mxfp4-bf16-qs.gguf` (`tools/nc_gguf_qscale.py`) with `llama-quantize --imatrix
-  quant/imatrix-calib.gguf`, the expert arguments `quant/allocc1-3.60.sh` and the dense arguments
-  `nano-builds/q-dense-q8-args.sh`; `nano-builds/q-make.sh` does both and scores the result.
+  `<model>.eprof`, seeded from the calibration profile `quant/calib.eprof` (C1's `.eprof.seed` is a copy).
+- Load: 5.06 GiB dense + 8.89 GiB experts in VRAM (102 of 512 per MoE layer), 44.6 GiB of experts in RAM, pinned at
+  load for the prefill expert stream. Check `free -g` first: it does not fit next to the factory's model.
+- Rebuild MXQ8: `SRC=$N/official-gguf/nano-mxfp4-bf16-qs.gguf nano-builds/q-make.sh qs-MXQ8
+  nano-builds/q-experts-mxfp4-args.sh nano-builds/q-dense-q8-args.sh` (about 70 s, then it scores the result). C1:
+  the same with `quant/allocc1-3.60.sh` as the expert arguments.
+- Prefill chunks of >= 512 tokens stream the cold experts to the GPU (`--stream-experts`); on gfx11 the grouped
+  experts run on WMMA (`NC_WMMA_MOE=0` / `NC_WMMA_MXFP4=0` turn that off).
 - Placement may change logits within the BF16 floor (decision 15); compare quality with `--promote 0`.
+- One quality run varies by about +-0.0002 mean KL and +-0.25 % top-1 (atomic accumulation order, CPU/GPU split).
 
 ## Rule: every model change is checked against reference dumps, layer by layer
 
