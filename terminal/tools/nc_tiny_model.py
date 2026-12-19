@@ -97,6 +97,9 @@ def main(argv=None) -> int:
     ap.add_argument("--conv-shape", choices=("c4", "c14"), default="c4", help="conv weight [C,4] or [C,1,4]")
     ap.add_argument("--tekken", help="tekken.json to truncate to --vocab (the engine and llama.cpp's converter need one)")
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--peaked-output", type=int, default=0, help="scale up this many output rows (MTP tests)")
+    ap.add_argument("--mtp-identity", action="store_true", help="mtp_linear passes the token embedding through")
+    ap.add_argument("--mtp", type=int, default=0, help="add an MTP layer with this draft depth (params.json mtp.depth)")
     a = ap.parse_args(argv)
 
     rng = np.random.default_rng(a.seed)
@@ -125,6 +128,44 @@ def main(argv=None) -> int:
             w.bf16(prefix + ".writer.write_logit", -2.0 + 0.5 * rng.standard_normal(R).astype(np.float32))
             w.bf16(prefix + ".writer.discount.retention_logit", 4.0 + rng.standard_normal(R).astype(np.float32))
 
+    def dsa(ap_):
+        lin(ap_ + ".wq", NH * HD, D, qscale=True)
+        lin(ap_ + ".wk", HD, D, qscale=True)
+        lin(ap_ + ".wv", HD, D, qscale=True)
+        lin(ap_ + ".wo", D, NH * HD, qscale=True, gain=0.5)
+        ip = ap_ + ".indexer"
+        norm(ip + ".q_input_norm.weight", D)
+        w.bf16(ip + ".q_input_norm.bias", 0.1 * rng.standard_normal(D).astype(np.float32))
+        lin(ip + ".wq_b", IH * ID, D, qscale=True)
+        lin(ip + ".wk", ID, D)
+        lin(ip + ".weights_proj", IH, D)
+        norm(ip + ".k_norm.weight", ID)
+        w.bf16(ip + ".k_norm.bias", 0.1 * rng.standard_normal(ID).astype(np.float32))
+
+    def moe(q, streams):
+        norm(q + ".ffn_norm.weight", D)
+        if streams:
+            conn(q + ".ffn_connection")
+            conn(q + ".shortcut_moe_reader", reader_only=True)
+        norm(q + ".shortcut_moe_pre_norm.weight", D)
+        lin(q + ".gate", a.experts, D, gain=2.0)
+        w.f32(q + ".router_biases", (0.02 * rng.standard_normal(a.experts)).astype(np.float32))
+        lin(q + ".routed_expert_down_proj", a.latent, D)
+        norm(q + ".routed_expert_norm.weight", a.latent)
+        lin(q + ".routed_expert_up_proj", D, a.latent, gain=0.5)
+        lin(q + ".shared_experts.w1", a.expert_hidden, D, qscale=True)
+        lin(q + ".shared_experts.w2", D, a.expert_hidden, qscale=True, gain=0.5)
+        # E2M1 codes average |x| ~2.4: choose the scale so w1 ~ 1/sqrt(latent), w2 ~ 1/sqrt(expert_hidden)
+        e1 = int(np.round(np.log2(1.0 / (2.4 * np.sqrt(a.latent)))))
+        e2 = int(np.round(np.log2(0.5 / (2.4 * np.sqrt(a.expert_hidden)))))
+        for e in range(a.experts):
+            wp, ws = mxfp4_random(rng, a.expert_hidden, a.latent, e1)
+            w.u8(f"{q}.experts.{e}.w1.weight", wp)
+            w.u8(f"{q}.experts.{e}.w1.weight_scale", ws)
+            wp, ws = mxfp4_random(rng, a.latent, a.expert_hidden, e2)
+            w.u8(f"{q}.experts.{e}.w2.weight", wp)
+            w.u8(f"{q}.experts.{e}.w2.weight_scale", ws)
+
     w.bf16("tok_embeddings.weight", rng.standard_normal((V, D)).astype(np.float32))
     sharing = []
     mixer_of = None
@@ -151,52 +192,44 @@ def main(argv=None) -> int:
             w.bf16(ap_ + ".decay.dt_bias", (-2.0 + rng.standard_normal(H)).astype(np.float32))
             norm(ap_ + ".o_norm.weight", H * VD)
         elif c == "*":
-            ap_ = p + ".attention"
-            lin(ap_ + ".wq", NH * HD, D, qscale=True)
-            lin(ap_ + ".wk", HD, D, qscale=True)
-            lin(ap_ + ".wv", HD, D, qscale=True)
-            lin(ap_ + ".wo", D, NH * HD, qscale=True, gain=0.5)
-            ip = ap_ + ".indexer"
-            norm(ip + ".q_input_norm.weight", D)
-            w.bf16(ip + ".q_input_norm.bias", 0.1 * rng.standard_normal(D).astype(np.float32))
-            lin(ip + ".wq_b", IH * ID, D, qscale=True)
-            lin(ip + ".wk", ID, D)
-            lin(ip + ".weights_proj", IH, D)
-            norm(ip + ".k_norm.weight", ID)
-            w.bf16(ip + ".k_norm.bias", 0.1 * rng.standard_normal(ID).astype(np.float32))
+            dsa(p + ".attention")
         elif c == "-":
             norm(p + ".ffn_norm.weight", D)
             conn(p + ".ffn_connection")
             lin(p + ".ffn.ffn.w1", a.hidden, D, qscale=True)
             lin(p + ".ffn.ffn.w2", D, a.hidden, qscale=True, gain=0.5)
         elif c == "E":
-            q = f"layers.{mixer_of}"           # a MoE is stored under its mixer's index, as in the real checkpoint
-            norm(q + ".ffn_norm.weight", D)
-            conn(q + ".ffn_connection")
-            conn(q + ".shortcut_moe_reader", reader_only=True)
-            norm(q + ".shortcut_moe_pre_norm.weight", D)
-            lin(q + ".gate", a.experts, D, gain=2.0)
-            w.f32(q + ".router_biases", (0.02 * rng.standard_normal(a.experts)).astype(np.float32))
-            lin(q + ".routed_expert_down_proj", a.latent, D)
-            norm(q + ".routed_expert_norm.weight", a.latent)
-            lin(q + ".routed_expert_up_proj", D, a.latent, gain=0.5)
-            lin(q + ".shared_experts.w1", a.expert_hidden, D, qscale=True)
-            lin(q + ".shared_experts.w2", D, a.expert_hidden, qscale=True, gain=0.5)
-            # E2M1 codes average |x| ~2.4: choose the scale so w1 ~ 1/sqrt(latent), w2 ~ 1/sqrt(expert_hidden)
-            e1 = int(np.round(np.log2(1.0 / (2.4 * np.sqrt(a.latent)))))
-            e2 = int(np.round(np.log2(0.5 / (2.4 * np.sqrt(a.expert_hidden)))))
-            for e in range(a.experts):
-                wp, ws = mxfp4_random(rng, a.expert_hidden, a.latent, e1)
-                w.u8(f"{q}.experts.{e}.w1.weight", wp)
-                w.u8(f"{q}.experts.{e}.w1.weight_scale", ws)
-                wp, ws = mxfp4_random(rng, a.latent, a.expert_hidden, e2)
-                w.u8(f"{q}.experts.{e}.w2.weight", wp)
-                w.u8(f"{q}.experts.{e}.w2.weight_scale", ws)
+            moe(f"layers.{mixer_of}", streams=True)   # a MoE is stored under its mixer's index, as in the checkpoint
         else:
             raise SystemExit(f"bad pattern char {c!r}")
+    if a.mtp:                                  # one DSA + MoE layer on a single stream, as mtp_layers.0 in the checkpoint
+        q = "mtp_layers.0"
+        norm(q + ".attention_norm.weight", D)
+        dsa(q + ".attention")
+        moe(q, streams=False)
+        norm("mtp_norm_e.weight", D)
+        norm("mtp_norm_h.weight", D)
+        if a.mtp_identity:
+            # pass the next token's embedding through: the draft is then the head applied to that embedding, which
+            # agrees with the main model where its own layers move h little, and near-ties give partial accepts
+            m = np.concatenate([np.eye(D, dtype=np.float32), np.zeros((D, D), np.float32)], axis=1)
+            m += 0.02 * rng.standard_normal((D, 2 * D)).astype(np.float32) / np.sqrt(2 * D)
+            w.bf16("mtp_linear.weight", m)
+            w.f32("mtp_linear.qscale_weight", qscale_for(m))
+        else:
+            lin("mtp_linear", D, 2 * D, qscale=True)
+        norm("mtp_norm.weight", D)
     norm("norm.weight", D)
     w.bf16("wide_residual_readout.read_logit", rng.standard_normal(R).astype(np.float32))
-    lin("output", V, D)
+    if a.peaked_output:
+        # K rows dominate the head, so greedy picks among K tokens and an MTP draft is right part of the time: every
+        # acceptance length occurs, and a wrong state after a rollback shows up as a different later choice.
+        m = rng.standard_normal((V, D)).astype(np.float32) / np.sqrt(D)
+        rows = rng.choice(np.arange(1000, V), a.peaked_output, replace=False)
+        m[rows] *= 8.0
+        w.bf16("output.weight", m)
+    else:
+        lin("output", V, D)
     w.save(out / "consolidated.safetensors")
 
     params = {
@@ -225,6 +258,13 @@ def main(argv=None) -> int:
                          "quantize_attn_projections": True, "quantize_indexer_q_projection": True},
         "converted": {"PackMxfp4RoutedExperts": True},
     }
+    if a.mtp:
+        params["mtp"] = {"n_layers": 1, "depth": a.mtp, "ragged_attention": None, "target_activation_layers": "-1",
+                         "norm_strategy": "megatron", "dspark": None, "is_moe": True, "nope": "nope",
+                         "shortcut_moe": True,
+                         "dsa": {"topk": a.topk_dsa, "n_heads": IH, "head_dim": ID, "rope_head_dim": 0,
+                                 "match_nope": True, "ssmax_scaling": False, "norm_eps": 1e-06, "sharing": None,
+                                 "fp8_indexer": True, "fp8_kv_cache": False}}
     (out / "params.json").write_text(json.dumps(params, indent=2) + "\n")
     if a.tekken:
         tk = json.loads(pathlib.Path(a.tekken).read_text())
