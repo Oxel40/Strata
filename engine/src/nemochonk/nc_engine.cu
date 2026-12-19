@@ -3161,10 +3161,12 @@ struct NcEngine::Impl {
                 int cand = plan.promote_candidates[(size_t)ci];
                 if (m.expert_to_slot[(size_t)cand] >= 0) continue;
                 int ri = g.promo_ring_cur;
-                // A pinned arena (prefill streaming) is copied from directly: no host memcpy, no staging slot.
+                // A pinned arena (prefill streaming) is copied from directly: no host memcpy. The ring's events still
+                // cap the copies in flight at PROMO_RING, so promotions do not crowd out the prefill expert stream.
                 static const bool stage_env = std::getenv("NC_PROMO_STAGE") != nullptr;
                 const bool direct = m.stream_ok && !stage_env;
-                if (!direct && (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess)) break;
+                if (g.promo_ring_ev[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess) break;
+                if (!direct && g.h_promo_ring[ri] == nullptr) break;
                 int victim_slot = -1;
                 uint64_t best_ts = UINT64_MAX;
                 for (int sl = 0; sl < m.vram_slots; ++sl) {
@@ -3194,9 +3196,9 @@ struct NcEngine::Impl {
                     cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
                                     g.h_promo_ring[ri], m.eb.total(),
                                     cudaMemcpyHostToDevice, g.copy_stream);
-                    cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
-                    g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
                 }
+                cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+                g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
                 m.promo_cands[launched] = cand;
                 m.promo_slots[launched] = victim_slot;
                 m.expert_hits[(size_t)cand] = 0;
