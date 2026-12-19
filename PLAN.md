@@ -760,3 +760,15 @@ so the scale can be recomputed from the BF16 weights.
     Python server needs a Tekken (`tekken-num3`) tokenizer pack, which comes with the launch/setup wiring ("Later").
 13. Factory (2026-12-19, replaces item 9): it **stays paused until the whole plan is done** (Q, M4, M5). It is then
     resumed with `resume.sh`, and the user is notified.
+14. Default quant (2026-12-19, replaces item 1's budget): **C1**, `strata-nano/quant/qs-C1-3.60.gguf` (45.87 GB).
+    Experts 3.58 bpw: Q3_K/Q3_K, with MXFP4 in blocks 12–15 and 32 (calibrated allocation, `nc_qsens.py alloc --gain
+    --types q3_k,mxfp4 --bpw 3.60`). The dense part is all Q8_0, from the qscale-patched BF16 GGUF. It is the same file
+    size as the 3.3 bpw budget with exact dense, but better and faster: KL 0.0305 vs the official weights (APEX-I-Compact
+    0.0401, fit test 0.0589), decode 54 tok/s without MTP.
+15. Placement (2026-12-19, replaces M4's "placement must not change logits"): placement may change logits up to about the
+    BF16 floor, as long as quality against the official weights is unchanged. Measured on C1: promote 3 vs promote 0,
+    KL 0.0021 between them; quality 0.0307 vs 0.0305. Dynamic promotion (`--promote 3`) stays the default.
+16. MTP (2026-12-19): **on by default, depth 2** (best for code at +35 %; on prose 52.5 vs 56.0 tok/s off). The MTP
+    layer comes from the official checkpoint (`--mtp-dir`).
+17. C1's rule-5 top-1 (98.17 % vs the floor's 98.24 %, 51 vs 49 misses) is accepted as counting noise. KL and p99 are
+    below the floor.

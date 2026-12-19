@@ -130,6 +130,24 @@ $B/venv-llama/bin/python $B/llama.cpp/convert_hf_to_gguf.py --mistral-format --o
 $B/llamacpp_ids $N/tiny-a-gguf/tiny-a-bf16.gguf 1,17,256 $N/dumps/x/llama 8        # built from terminal/ref/llamacpp_ids.cpp
 ```
 
+## Run Nano on this machine (decided 2026-12-19, PLAN.md decisions 14-16)
+
+```sh
+N=/run/media/erik/7092D9D692D9A0C0/strata-nano; B=/home/erik/Documents/gits/Strata/nano-builds
+HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-C1-3.60.gguf \
+  --mtp-dir $N/official --mtp-depth 2 --port 8091 --host 127.0.0.1 --ctx 32768
+```
+
+- OpenAI-style `/v1/chat/completions` (reasoning, tool calls, streaming) and `/health`. Never use port 8080 (the
+  factory's server).
+- `--promote 3` (dynamic expert promotion) is the default. The engine reads and updates the expert profile
+  `qs-C1-3.60.gguf.eprof`, which was seeded from the calibration profile `quant/calib.eprof`.
+- Load: 5.35 GiB dense + 9.65 GiB experts in VRAM, 39.2 GiB of experts in RAM. Check `free -g` first.
+- Rebuild C1 from `official-gguf/nano-mxfp4-bf16-qs.gguf` (`tools/nc_gguf_qscale.py`) with `llama-quantize --imatrix
+  quant/imatrix-calib.gguf`, the expert arguments `quant/allocc1-3.60.sh` and the dense arguments
+  `nano-builds/q-dense-q8-args.sh`; `nano-builds/q-make.sh` does both and scores the result.
+- Placement may change logits within the BF16 floor (decision 15); compare quality with `--promote 0`.
+
 ## Rule: every model change is checked against reference dumps, layer by layer
 
 A change to anything that touches model numerics needs this check: weight loading, a kernel, a quant, the router,
