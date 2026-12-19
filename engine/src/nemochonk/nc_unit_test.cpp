@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -814,6 +815,48 @@ static bool test_mxfp4_grouped_wide_parity() {
                 ok ? "PASS" : "FAIL", rel, cosv);
     for (int e = 0; e < E; ++e) { cudaFree(dp1[e]); cudaFree(ds1[e]); cudaFree(dp2[e]); cudaFree(ds2[e]); }
     return ok;
+}
+
+// NC_BENCH_CPU=1: time the CPU expert pool on decode-shaped work (n Q3_K experts x 1 token, Nano shape).
+static void bench_cpu_kquant_decode() {
+    if (!std::getenv("NC_BENCH_CPU")) return;
+    std::mt19937 rng(7);
+    const int L = 768, I = 4096;
+    const NcQuantType qt = NcQuantType::Q3_K;
+    const size_t w1b = nc_qtype_row_bytes(qt, L) * I, w2b = nc_qtype_row_bytes(qt, I) * L;
+    const int NE = 64;                                   // distinct experts, cycled so the data is not in cache
+    std::vector<std::vector<uint8_t>> w1(NE), w2(NE);
+    for (int e = 0; e < NE; ++e) {
+        w1[e].resize(w1b); w2[e].resize(w2b);
+        fill_valid_kquant(qt, w1[e].data(), I, L, rng);
+        fill_valid_kquant(qt, w2[e].data(), L, I, rng);
+    }
+    std::vector<float> lat((size_t)4 * L), out((size_t)4 * L);
+    for (auto& v : lat) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    for (int nthr : {13, 8, 6, 4}) {
+        CpuMxfp4Pool pool(nthr);
+        for (int n : {1, 3, 6}) {
+            const int reps = 300;
+            int ec = 0;
+            double t = 0;
+            for (int r = 0; r < reps; ++r) {
+                std::vector<CpuExpertGroup> gs((size_t)n);
+                for (int j = 0; j < n; ++j) {
+                    auto& cg = gs[(size_t)j];
+                    cg.fmt = ExpertFmt::KQUANT; cg.w1_qtype = qt; cg.w2_qtype = qt;
+                    cg.w1_packed = w1[(size_t)(ec % NE)].data(); cg.w2_packed = w2[(size_t)(ec % NE)].data(); ++ec;
+                    cg.count = 1; cg.token_idx[0] = 0; cg.weight[0] = 0.3f;
+                }
+                std::fill(out.begin(), out.end(), 0.0f);
+                const auto t0 = std::chrono::steady_clock::now();
+                pool.run_groups(gs.data(), n, lat.data(), out.data(), 1, L, I, 16.0f);
+                t += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            }
+            const double us = t / reps;
+            std::printf("[BENCH] CPU pool %2d threads, %d Q3_K experts x 1 token: %7.1f us (%.1f GB/s of weights)\n",
+                        nthr, n, us, n * (double)(w1b + w2b) / (us * 1e3));
+        }
+    }
 }
 
 static bool test_kquant_cuda_and_cpu_parity() {
@@ -2895,6 +2938,7 @@ int main() {
     ok &= test_dsa_kv_quant_parity();
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
+    bench_cpu_kquant_decode();
     ok &= test_sampling_dist_prefix_sort();
     ok &= test_kquant_grouped_wide_parity();
     ok &= test_mxfp4_grouped_wide_parity();

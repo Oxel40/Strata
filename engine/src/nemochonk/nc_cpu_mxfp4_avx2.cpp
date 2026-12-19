@@ -397,11 +397,15 @@ void nc_q6k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
 void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                     int cnt, int K, float* out_m) noexcept {
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    // Per 32-element block b: maddubs(|q|, sign(a, q)) gives 16 pair sums (|.| <= 1016), madd with the block's two
+    // 16-element scales (sc[2b] in the low 128 bits, sc[2b+1] in the high) gives 8 exact int32 sums of 4 elements x
+    // scale; they are scaled by d * a.d into 8 float lanes per token, summed across lanes once per row.
     const int nsb = K >> 8;
     const __m256i m3 = _mm256_set1_epi8(0x03);
     const __m256i m1 = _mm256_set1_epi8(0x01);
     const __m256i four = _mm256_set1_epi8(4);
-    float acc[8] = {};
+    __m256 accv[8];
+    for (int m = 0; m < cnt; ++m) accv[m] = _mm256_setzero_ps();
     for (int sb = 0; sb < nsb; ++sb) {
         const uint8_t* p = row + (size_t)sb * 110u;
         const __m256i hm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
@@ -413,7 +417,7 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
             const int hi2 = (sc_raw[8 + (t & 3)] >> (2 * (t >> 2))) & 3;
             sc[t] = (lo4 | (hi2 << 4)) - 32;
         }
-        __m256i qv[8], av[8];
+        __m256i qv[8], av[8], scv[8];
         for (int n = 0; n < 2; ++n) {
             const __m256i qs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32 + 32 * n));
             for (int k = 0; k < 4; ++k) {
@@ -424,19 +428,26 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
                 av[4 * n + k] = _mm256_abs_epi8(qv[4 * n + k]);
             }
         }
+        for (int b = 0; b < 8; ++b) {
+            scv[b] = _mm256_set_m128i(_mm_set1_epi16((short)sc[2 * b + 1]), _mm_set1_epi16((short)sc[2 * b]));
+        }
         for (int m = 0; m < cnt; ++m) {
             const NcCpuActQ8_1* a = act_ptrs[m] + (sb << 3);
-            float s = acc[m];
+            __m256 acc = accv[m];
             for (int b = 0; b < 8; ++b) {
-                __m256i aq = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a[b].qs));
-                int lo16, hi16;
-                dot_u8s8_halves_avx2(av[b], _mm256_sign_epi8(aq, qv[b]), lo16, hi16);
-                s += (d * a[b].d) * (float)(sc[2 * b] * lo16 + sc[2 * b + 1] * hi16);
+                const __m256i aq  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a[b].qs));
+                const __m256i p16 = _mm256_maddubs_epi16(av[b], _mm256_sign_epi8(aq, qv[b]));
+                const __m256i p32 = _mm256_madd_epi16(p16, scv[b]);
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(d * a[b].d), acc);
             }
-            acc[m] = s;
+            accv[m] = acc;
         }
     }
-    for (int m = 0; m < cnt; ++m) out_m[m] = acc[m];
+    for (int m = 0; m < cnt; ++m) {
+        const __m128 h = _mm_add_ps(_mm256_castps256_ps128(accv[m]), _mm256_extractf128_ps(accv[m], 1));
+        const __m128 h2 = _mm_add_ps(h, _mm_movehl_ps(h, h));
+        out_m[m] = _mm_cvtss_f32(_mm_add_ss(h2, _mm_shuffle_ps(h2, h2, 1)));
+    }
 #else
     (void)row; (void)act_ptrs; (void)K;
     for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;

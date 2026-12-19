@@ -3161,7 +3161,10 @@ struct NcEngine::Impl {
                 int cand = plan.promote_candidates[(size_t)ci];
                 if (m.expert_to_slot[(size_t)cand] >= 0) continue;
                 int ri = g.promo_ring_cur;
-                if (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess) break;
+                // A pinned arena (prefill streaming) is copied from directly: no host memcpy, no staging slot.
+                static const bool stage_env = std::getenv("NC_PROMO_STAGE") != nullptr;
+                const bool direct = m.stream_ok && !stage_env;
+                if (!direct && (g.h_promo_ring[ri] == nullptr || cudaEventQuery(g.promo_ring_ev[ri]) != cudaSuccess)) break;
                 int victim_slot = -1;
                 uint64_t best_ts = UINT64_MAX;
                 for (int sl = 0; sl < m.vram_slots; ++sl) {
@@ -3183,12 +3186,17 @@ struct NcEngine::Impl {
                 int old_e = m.slot_to_expert[(size_t)victim_slot];
                 if (old_e >= 0) m.expert_to_slot[(size_t)old_e] = -1;
                 m.slot_to_expert[(size_t)victim_slot] = -1;
-                std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
-                cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
-                                g.h_promo_ring[ri], m.eb.total(),
-                                cudaMemcpyHostToDevice, g.copy_stream);
-                cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
-                g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+                if (direct) {
+                    cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb), m.host_w1_p(cand), m.eb.total(),
+                                    cudaMemcpyHostToDevice, g.copy_stream);
+                } else {
+                    std::memcpy(g.h_promo_ring[ri], m.host_w1_p(cand), m.eb.total());
+                    cudaMemcpyAsync(m.gpu_slot_base(victim_slot, m.eb),
+                                    g.h_promo_ring[ri], m.eb.total(),
+                                    cudaMemcpyHostToDevice, g.copy_stream);
+                    cudaEventRecord(g.promo_ring_ev[ri], g.copy_stream);
+                    g.promo_ring_cur = (ri + 1) % GpuCtx::PROMO_RING;
+                }
                 m.promo_cands[launched] = cand;
                 m.promo_slots[launched] = victim_slot;
                 m.expert_hits[(size_t)cand] = 0;
