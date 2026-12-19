@@ -37,14 +37,17 @@ struct NcEngineOpts {
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
     // Prefill expert streaming: a chunk of at least stream_min_chunk tokens copies the experts it routes to that are
     // not in VRAM from (pinned) RAM into a VRAM ring and runs them on the GPU; the experts with the fewest rows stay on
-    // the CPU, as many as finish within the copy time (stream_cpu_us per row against stream_gbps). 0 = off.
+    // the CPU, as many as finish within the copy time (stream_cpu_us per row against stream_gbps; stream_cpu_long_us
+    // per row in chunks of 1024+ tokens, where the CPU overlaps more GPU work: measured best 40 for a 55-token prompt,
+    // 20 for 3.5K and 30K prompts on the 7700X). 0 = off.
     int stream_min_chunk = 32;          // --stream-experts N (32 is the floor: short prompts gain most, 139 -> 225 tok/s)
     int stream_ring_mb = 256;           // --stream-ring MB: VRAM for the ring (4 parts)
     double stream_cpu_us = 40.0;        // --stream-cpu-us: CPU time per (token, expert) row, for the split
+    double stream_cpu_long_us = 20.0;   // --stream-cpu-long-us: the same for chunks of 1024+ tokens
     double stream_gbps = 25.0;          // --stream-gbps: host-to-GPU bandwidth, for the split
     // Decode streaming: a step of at most 6 tokens (decode, MTP verify) also streams some cold experts through the ring
     // while the CPU runs the rest, split by stream_decode_us (CPU time per cold expert; + 1/5 of it per extra token).
-    double stream_decode_us = 30.0;     // --stream-decode-us (a tuning knob: 25-40 measured best); 0 = all cold on CPU
+    double stream_decode_us = 50.0;     // --stream-decode-us (tuning knob; 50-70 best at 4K and 30K context with chunk 4096); 0 = all cold on CPU
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true

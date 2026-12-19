@@ -252,6 +252,7 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
 
+constexpr int NC_DSA_TOPK_ROWS = 6;   // query rows the multi-block decode top-k takes (topk_scratch rows)
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
@@ -350,6 +351,11 @@ bool nc_kquant_grouped_wide(NcQuantType w1_qt, NcQuantType w2_qt, int latent_dim
 // The same for OCP MXFP4 experts (bf16 matrix cores; NC_WMMA_MXFP4=0 turns it off). The launch returns false when
 // the path is not there, and the caller runs its own kernels.
 bool nc_mxfp4_grouped_wide(int latent_dim, int inter_dim);
+// DSA indexer prefill scores on the gfx11 matrix cores (T >= 16, idx_dim 128); false = not available, use the FMA kernel.
+// NC_WMMA_IDX=0 turns it off.
+bool nc_dsa_indexer_scores_wmma(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                const __nv_bfloat16* idx_k_cache, float* scores, int pos_start, int T,
+                                int score_stride, int idx_heads, int idx_dim, float w_scale, cudaStream_t stream);
 bool nc_mxfp4_grouped_wide_launch(const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups,
                                   const int32_t* d_group_tok_ids, const float* d_group_weights,
                                   __nv_bfloat16* inter_scratch, float* latent_accum, int latent_dim, int inter_dim,

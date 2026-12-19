@@ -280,6 +280,8 @@ struct alignas(16) GpuGroupPacket {
 struct GpuCtx {
     static constexpr int PROMO_RING    = 8;
     static constexpr int SINGLE_D2H_MAX_T = 6;
+    // task rows d_moe_inter holds (Tmax * K, or fewer when the MXFP4 grouped launches run in pieces)
+    int moe_inter_tasks = 0;
     static constexpr int TASK_PKT_RING = 32;
     static constexpr int GROUP_PKT_RING = 32;
     static constexpr int CPU_OUT_RING  = 4;
@@ -988,6 +990,7 @@ struct NcEngine::Impl {
     std::vector<std::pair<int, int>> stream_cands;
     int    stream_min_chunk = 0;            // opts.stream_min_chunk, 0 when no ring was allocated
     double stream_cpu_us = 40.0;
+    double stream_cpu_long_us = 20.0;
     double stream_gbps = 25.0;
     double stream_decode_us = 0.0;
 
@@ -2458,6 +2461,10 @@ struct NcEngine::Impl {
         std::vector<int> stream_e0, stream_g0, stream_part;
         int stream_tasks_end = 0;           // task rows used, resident + streamed
         int stream_copied = 0;              // batches whose copy is queued
+        // MXFP4 grouped launches in pieces of at most GpuCtx::moe_inter_tasks task rows, so d_moe_inter holds one
+        // piece: piece i is groups [piece_g0[i], piece_g0[i+1]) whose first task row is piece_t0[i]. The pieces cut at
+        // the resident / streamed-batch boundaries. Empty when d_moe_inter holds every task row.
+        std::vector<int> piece_g0, piece_t0;
     };
 
     static size_t single_d2h_ids_bytes(int T, int K) {
@@ -2539,6 +2546,25 @@ struct NcEngine::Impl {
         cudaEventRecord(g.stream_ready_ev[part], g.copy_stream);
     }
 
+    // NC_STEP_PROF=1: host time blocked in decode-sized MoE layers (T <= 6), printed every 4,000 layers: waiting for the
+    // router ids (the GPU is behind) and waiting for the CPU experts (the CPU is behind), against the wall time.
+    static void nc_step_prof_add(int what, std::chrono::steady_clock::time_point t0, int T) {
+        static const bool on = std::getenv("NC_STEP_PROF") != nullptr;
+        if (!on) return;
+        static double acc[2] = {0, 0};
+        static long n = 0, rows = 0;
+        static auto w0 = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        acc[what] += std::chrono::duration<double, std::milli>(now - t0).count();
+        if (what == 0) { ++n; rows += T; }
+        if (n >= 4000) {
+            const double wall = std::chrono::duration<double, std::milli>(now - w0).count();
+            std::fprintf(stderr, "[nc-step-prof] %ld MoE layers (%.2f rows avg): wall %.0f ms, router wait %.0f ms, CPU expert wait %.0f ms\n",
+                         n, (double)rows / (double)n, wall, acc[0], acc[1]);
+            acc[0] = acc[1] = 0; n = 0; rows = 0; w0 = now;
+        }
+    }
+
     void sync_and_dispatch_moe(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                                int T, bool overlap_cpu, int promote_thresh, NcStats& stats,
                                MoeDispatchPlan& plan) {
@@ -2546,7 +2572,9 @@ struct NcEngine::Impl {
         const int E = cfg.num_experts;
         const int K = cfg.num_experts_per_tok;
 
+        const auto sp_t0 = std::chrono::steady_clock::now();
         cudaEventSynchronize(g.ev_router);
+        if (T <= 6) nc_step_prof_add(0, sp_t0, T);
 
         plan.cpu_groups.clear();
         plan.promote_candidates.clear();
@@ -2557,6 +2585,8 @@ struct NcEngine::Impl {
         plan.stream_part.clear();
         plan.stream_tasks_end = 0;
         plan.stream_copied = 0;
+        plan.piece_g0.clear();
+        plan.piece_t0.clear();
         plan.n_gpu_tasks = 0;
         plan.n_gpu_groups = 0;
         plan.n_peer_tasks = 0;
@@ -2733,7 +2763,8 @@ struct NcEngine::Impl {
                 }
             }
             // Prefill streaming: which cold experts go to the GPU ring. Fewest rows first stay on the CPU while the
-            // CPU's time (rows x stream_cpu_us) stays under the copy time of the experts left to stream.
+            // CPU's time (rows x stream_cpu_us, or stream_cpu_long_us from 1024 tokens) stays under the copy time of the
+            // experts left to stream.
             // Small steps (decode, MTP verify) stream too when the CPU would be the critical path: there the cost is per
             // expert (its weights are read once for all its rows), stream_decode_us plus a fifth of it per extra row.
             const bool small_t = T <= GpuCtx::SINGLE_D2H_MAX_T && stream_decode_us > 0.0;
@@ -2753,7 +2784,7 @@ struct NcEngine::Impl {
                 const double t_e = (double)m.eb.total() / (stream_gbps * 1e3);   // us per expert copy
                 double t_stream = t_e * (double)stream_cands.size(), t_cpu = 0.0;
                 auto cpu_cost = [&](int rows) {
-                    return small_t ? stream_decode_us * (1.0 + 0.2 * (double)(rows - 1)) : rows * stream_cpu_us;
+                    return small_t ? stream_decode_us * (1.0 + 0.2 * (double)(rows - 1)) : rows * (T >= 1024 ? stream_cpu_long_us : stream_cpu_us);
                 };
                 size_t k = 0;
                 while (k < stream_cands.size() && t_cpu + cpu_cost(stream_cands[k].first) <= t_stream - t_e) {
@@ -2932,6 +2963,28 @@ struct NcEngine::Impl {
                 plan.stream_tasks_end = all_tok;
                 stats.stream_experts += (uint64_t)n_se;
             }
+            if (!m.is_kquant && all_tok > g.moe_inter_tasks) {
+                // cut points: the resident range end and every streamed batch start, then by task count
+                std::vector<int> must;
+                must.push_back(grp_cnt);
+                for (int gb : plan.stream_g0) must.push_back(gb);
+                size_t mi = 0;
+                int t0 = 0;
+                plan.piece_g0.push_back(0);
+                plan.piece_t0.push_back(0);
+                for (int gi = 0; gi < all_grp; ++gi) {
+                    while (mi < must.size() && must[mi] < gi) ++mi;
+                    const GpuExpertGroup& gr = g_grps_dst[gi];
+                    const bool forced = mi < must.size() && must[mi] == gi && gi > plan.piece_g0.back();
+                    if (gi > plan.piece_g0.back() && (forced || gr.tok_offset + gr.count - t0 > g.moe_inter_tasks)) {
+                        plan.piece_g0.push_back(gi);
+                        plan.piece_t0.push_back(gr.tok_offset);
+                        t0 = gr.tok_offset;
+                    }
+                }
+                plan.piece_g0.push_back(all_grp);
+                plan.piece_t0.push_back(all_tok);
+            }
             if (all_grp > 0) {
                 if (hgp) {
                     cudaMemcpyAsync(g.d_group_pkt + plan.grp_pkt_slot, hgp, sizeof(GpuGroupPacket),
@@ -3092,6 +3145,24 @@ struct NcEngine::Impl {
         const GpuExpertGroup* dg_grps = plan.use_group_pkt ? g.d_group_pkt[plan.grp_pkt_slot].groups  : g.d_groups;
         const int32_t*        dg_toks = plan.use_group_pkt ? g.d_group_pkt[plan.grp_pkt_slot].tok_idx : g.d_task_tok;
         const float*          dg_wts  = plan.use_group_pkt ? g.d_group_pkt[plan.grp_pkt_slot].weights : g.d_task_wt;
+        // MXFP4 grouped experts, groups [ga, gb): one launch, or one per piece (plan.piece_g0) with d_moe_inter
+        // rebased so the piece's first task row is its row 0.
+        auto mx_grouped = [&](int ga, int gb) {
+            const bool tc = NC_HAVE_MXFP4_TC && T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4;
+            const bool wide = T >= 32 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4;
+            if (plan.piece_g0.empty()) {
+                nc_mxfp4_experts_gpu_grouped(g.d_latent_in, dg_grps + ga, gb - ga, dg_toks, dg_wts, g.d_moe_inter,
+                                             g.d_latent_accum, L, I, cfg.clamp_scale, g.stream, tc, wide);
+                return;
+            }
+            for (size_t pi = 0; pi + 1 < plan.piece_g0.size(); ++pi) {
+                const int pa = std::max(ga, plan.piece_g0[pi]), pb = std::min(gb, plan.piece_g0[pi + 1]);
+                if (pa >= pb) continue;
+                nc_mxfp4_experts_gpu_grouped(g.d_latent_in, dg_grps + pa, pb - pa, dg_toks, dg_wts,
+                                             g.d_moe_inter - (ptrdiff_t)plan.piece_t0[pi] * I,
+                                             g.d_latent_accum, L, I, cfg.clamp_scale, g.stream, tc, wide);
+            }
+        };
         if (plan.n_gpu_tasks > 0) {
             const uint8_t* const* dp_w1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].w1_ptrs : g.d_w1_ptrs;
             const uint8_t* const* dp_s1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].s1_ptrs : g.d_s1_ptrs;
@@ -3123,12 +3194,7 @@ struct NcEngine::Impl {
                     dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
                     plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
             } else {
-                nc_mxfp4_experts_gpu_grouped(
-                    g.d_latent_in, dg_grps, plan.n_gpu_groups,
-                    dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
-                    L, I, cfg.clamp_scale, g.stream,
-                    (NC_HAVE_MXFP4_TC && T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
-                    T >= 32 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4);
+                mx_grouped(0, plan.n_gpu_groups);
             }
         }
 
@@ -3148,12 +3214,7 @@ struct NcEngine::Impl {
                     g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream, T >= 32);
             } else {
-                nc_mxfp4_experts_gpu_grouped(
-                    g.d_latent_in, dg_grps + g0, ng,
-                    dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
-                    L, I, cfg.clamp_scale, g.stream,
-                    (NC_HAVE_MXFP4_TC && T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
-                    T >= 32 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4);
+                mx_grouped(g0, g0 + ng);
             }
             cudaEventRecord(g.stream_free_ev[part], g.stream);
             g.stream_part_used[part] = true;
@@ -3182,7 +3243,9 @@ struct NcEngine::Impl {
         if (!plan.cpu_groups.empty()) {
             float* h_cpu = g.h_latent_cpu_ring[plan.cpu_slot];
             if (plan.cpu_async_started) {
+                const auto sp_t0 = std::chrono::steady_clock::now();
                 cpu_pool->wait_groups_async();
+                if (T <= 6) nc_step_prof_add(1, sp_t0, T);
                 plan.cpu_async_started = false;
             } else {
                 const bool sd2h = (T <= GpuCtx::SINGLE_D2H_MAX_T && cfg.num_experts_per_tok <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr);
@@ -3665,6 +3728,25 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     const int I = cfg_.expert_hidden_dim;
     const int K = cfg_.num_experts_per_tok;
 
+    // Any K-quant routed experts (GGUF main or MTP file)? They need the full-size MoE scratch.
+    bool kq_experts = false;
+    if (impl_->is_gguf) {
+        for (const NcGgufDir* src : {&impl_->gguf, &impl_->mtp_gguf}) {
+            for (int b = 0; b < 512 && !kq_experts; ++b) {
+                const GgufTensorInfo* t = src->find("blk." + std::to_string(b) + ".ffn_up_exps.weight");
+                const GgufTensorInfo* t2 = src->find("blk." + std::to_string(b) + ".ffn_down_exps.weight");
+                if ((t && nc_qtype_is_kquant(t->qtype)) || (t2 && nc_qtype_is_kquant(t2->qtype))) kq_experts = true;
+            }
+            for (const char* n : {"mtp_layers.0.ffn_up_exps.weight", "mtp_layers.0.ffn_down_exps.weight"}) {
+                const GgufTensorInfo* t = src->find(n);
+                if (t && nc_qtype_is_kquant(t->qtype)) kq_experts = true;
+            }
+        }
+    }
+    const int moe_inter_cap = [] {   // NC_MOE_INTER_TASKS: task rows per MXFP4 grouped launch (default 8192)
+        const char* e = std::getenv("NC_MOE_INTER_TASKS");
+        return e ? std::atoi(e) : 8192;
+    }();
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_emb_stage, (size_t)Tmax * H * sizeof(uint16_t)));
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
 
@@ -3713,7 +3795,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads, err))) return false;
         const size_t idx_tile_rows = (size_t)std::min(Tmax, GpuCtx::IDX_TILE);
         if (!(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
-        if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>((size_t)2052 + (size_t)opts.max_ctx, err))) return false;
+        const size_t topk_scratch_words = (size_t)NC_DSA_TOPK_ROWS * ((size_t)2052 + (size_t)opts.max_ctx);
+        if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>(topk_scratch_words, err))) return false;
+        NC_CUDA_CHECK(cudaMemset(g.d_idx_topk_scratch, 0, topk_scratch_words * sizeof(uint32_t)));
         if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
         const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 64u);
         if (!(g.d_attn_split_o  = g.dev_alloc<float>(max_split_slots * cfg_.n_heads * cfg_.head_dim, err))) return false;
@@ -3729,7 +3813,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_latent_accum  = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_cpu_in = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
-        if (!(g.d_moe_inter     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * K * I, err))) return false;
+        // MXFP4 experts launch in pieces of at most moe_inter_tasks rows (plan.piece_g0), so the intermediate needs
+        // no more than that; K-quant experts index it (and the Q8 images below) by every task row.
+        g.moe_inter_tasks = kq_experts ? Tmax * K : std::min(Tmax * K, std::max(512, moe_inter_cap));
+        if (!(g.d_moe_inter     = g.dev_alloc<__nv_bfloat16>((size_t)g.moe_inter_tasks * I, err))) return false;
 
         if (!(g.d_w1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
         if (!(g.d_s1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
@@ -3742,8 +3829,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
             if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
             if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
-            if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
-            if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
+            if (kq_experts) {   // only the K-quant expert kernels use these
+                if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
+                if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
+            }
         }
 
         NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_ids, (size_t)Tmax * K * sizeof(int32_t)));
@@ -4296,6 +4385,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     // host. A layer whose arena cannot be pinned keeps its cold experts on the CPU.
     impl_->stream_min_chunk = 0;
     impl_->stream_cpu_us = std::max(1.0, opts.stream_cpu_us);
+    impl_->stream_cpu_long_us = std::max(1.0, opts.stream_cpu_long_us);
     impl_->stream_gbps = std::max(0.5, opts.stream_gbps);
     impl_->stream_decode_us = std::max(0.0, opts.stream_decode_us);
     impl_->stream_mark.assign((size_t)std::max(1, cfg_.num_experts), 0);

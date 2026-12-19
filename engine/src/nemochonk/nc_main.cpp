@@ -127,8 +127,9 @@ void print_usage() {
         "  --stream-experts N     Prefill chunks of N+ tokens stream non-resident experts to the GPU (default: 32, the minimum; 0 = off)\n"
         "  --stream-ring MB       VRAM for the expert stream ring (default: 256)\n"
         "  --stream-cpu-us X      CPU cost per (token, expert) row for the CPU/stream split (default: 40)\n"
+        "  --stream-cpu-long-us X The same for prefill chunks of 1024+ tokens (default: 20)\n"
         "  --stream-gbps X        Host-to-GPU bandwidth for the CPU/stream split (default: 25)\n"
-        "  --stream-decode-us X   Decode/MTP-verify steps stream cold experts too; X = CPU us per cold expert in the split (default: 30, 0 = off)\n"
+        "  --stream-decode-us X   Decode/MTP-verify steps stream cold experts too; X = CPU us per cold expert in the split (default: 50, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
@@ -659,6 +660,7 @@ int main(int argc, char** argv) {
         else if (a == "--stream-experts") opts.stream_min_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--stream-ring") opts.stream_ring_mb = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--stream-cpu-us") opts.stream_cpu_us = std::atof(nx().c_str());
+        else if (a == "--stream-cpu-long-us") opts.stream_cpu_long_us = std::atof(nx().c_str());
         else if (a == "--stream-gbps") opts.stream_gbps = std::atof(nx().c_str());
         else if (a == "--stream-decode-us") opts.stream_decode_us = std::max(0.0, std::atof(nx().c_str()));
         else if (a == "--expert-profile") opts.expert_profile = nx();

@@ -1785,6 +1785,78 @@ __global__ void k_gdp_wy_store(float* __restrict__ ssm_state,
     }
 }
 
+// The sequential part of the WY prefill in one launch: per 32-token chunk, wu[:,128:] += wu[:,:128] S^T, then
+// y = r wu[:96,128:], the outputs y[:32] + wu[96:,128:] and S = total S + y[32:]^T. Every step only touches state row
+// j (dv index) for output column j, so a workgroup owns NJ columns of one head and walks all chunks with its slice
+// of S in LDS. Same products as the per-chunk SGEMMs + k_gdp_wy_store, in fp32 (summation order differs).
+template <int NJ>
+__global__ void __launch_bounds__(256) k_gdp_wy_scan(float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
+                                                     const GdpWyBlock* __restrict__ blocks, int T, int H) {
+    constexpr int HJ = NJ / 2;  // columns per thread: two threads per row
+    const int h = blockIdx.y;
+    const int j0 = blockIdx.x * NJ;
+    const int tid = threadIdx.x;
+    __shared__ float S[NJ][129];
+    __shared__ float tmp[128][NJ + 1];
+    float* st = ssm_state + ((int64_t)h * 64 + j0) * 128;
+    for (int p = tid; p < NJ * 128; p += 256) S[p >> 7][p & 127] = st[p];
+    __syncthreads();
+    const int n_chunks = (T + 31) / 32;
+    const int jb = (tid & 1) * HJ;
+    for (int c = 0; c < n_chunks; ++c) {
+        const GdpWyBlock& z = blocks[(int64_t)c * H + h];
+        {
+            const int i = tid >> 1;
+            float acc[HJ];
+            #pragma unroll
+            for (int jj = 0; jj < HJ; ++jj) acc[jj] = z.wu[i][128 + j0 + jb + jj];
+            const float4* wr = reinterpret_cast<const float4*>(z.wu[i]);
+            #pragma unroll 4
+            for (int k4 = 0; k4 < 32; ++k4) {
+                const float4 w = wr[k4];
+                #pragma unroll
+                for (int jj = 0; jj < HJ; ++jj) {
+                    const float* s = &S[jb + jj][k4 * 4];
+                    acc[jj] = fmaf(w.x, s[0], fmaf(w.y, s[1], fmaf(w.z, s[2], fmaf(w.w, s[3], acc[jj]))));
+                }
+            }
+            #pragma unroll
+            for (int jj = 0; jj < HJ; ++jj) tmp[i][jb + jj] = acc[jj];
+        }
+        __syncthreads();
+        const float total = z.total;
+        for (int idx = tid; idx < 160 * 2; idx += 256) {
+            const int i = idx >> 1;
+            float acc[HJ];
+            #pragma unroll
+            for (int jj = 0; jj < HJ; ++jj) acc[jj] = 0.0f;
+            const float4* rr = reinterpret_cast<const float4*>(z.r[i]);
+            #pragma unroll 4
+            for (int p4 = 0; p4 < 24; ++p4) {
+                const float4 a = rr[p4];
+                #pragma unroll
+                for (int jj = 0; jj < HJ; ++jj) {
+                    acc[jj] = fmaf(a.w, tmp[p4 * 4 + 3][jb + jj], fmaf(a.z, tmp[p4 * 4 + 2][jb + jj],
+                              fmaf(a.y, tmp[p4 * 4 + 1][jb + jj], fmaf(a.x, tmp[p4 * 4][jb + jj], acc[jj]))));
+                }
+            }
+            if (i < 32) {
+                const int t = c * 32 + i;
+                if (t < T) {
+                    __nv_bfloat16* o = out + ((int64_t)t * H + h) * 64 + j0 + jb;
+                    #pragma unroll
+                    for (int jj = 0; jj < HJ; ++jj) o[jj] = nc_f32_to_bf16_dev(acc[jj] + tmp[96 + i][jb + jj]);
+                }
+            } else {
+                #pragma unroll
+                for (int jj = 0; jj < HJ; ++jj) S[jb + jj][i - 32] = fmaf(total, S[jb + jj][i - 32], acc[jj]);
+            }
+        }
+        __syncthreads();
+    }
+    for (int p = tid; p < NJ * 128; p += 256) st[p] = S[p >> 7][p & 127];
+}
+
 size_t nc_gdp_wy_workspace_bytes(int max_sub_T, int n_heads) {
     const int chunks = (max_sub_T + 31) / 32;
     return (size_t)chunks * (size_t)n_heads * sizeof(GdpWyBlock);
@@ -1839,6 +1911,15 @@ bool nc_gdp_wy_prefill(cublasHandle_t cublas, void* workspace, size_t workspace_
         if (mm(96, 192, 96, &z->gram[0][0], 96, &z->rhs[0][0], 192, &z->wu[0][0], 192, count, false, false, false) != CUBLAS_STATUS_SUCCESS)
             return false;
 
+        static const int scan_nj = [] {
+            const char* e = std::getenv("NC_GDP_SCAN");      // 0 = per-chunk SGEMMs; 4, 8 (default), 16, 32 = columns per block
+            const int v = e ? std::atoi(e) : 8;
+            return (v == 0 || v == 4 || v == 8 || v == 16 || v == 32) ? v : 8;
+        }();
+        if (scan_nj == 4) { k_gdp_wy_scan<4><<<dim3(64 / 4, n_heads), 256, 0, stream>>>(ssm_state, o_sub, blocks, sub_T, n_heads); continue; }
+        if (scan_nj == 8) { k_gdp_wy_scan<8><<<dim3(64 / 8, n_heads), 256, 0, stream>>>(ssm_state, o_sub, blocks, sub_T, n_heads); continue; }
+        if (scan_nj == 16) { k_gdp_wy_scan<16><<<dim3(64 / 16, n_heads), 256, 0, stream>>>(ssm_state, o_sub, blocks, sub_T, n_heads); continue; }
+        if (scan_nj == 32) { k_gdp_wy_scan<32><<<dim3(64 / 32, n_heads), 256, 0, stream>>>(ssm_state, o_sub, blocks, sub_T, n_heads); continue; }
         for (int start = 0; start < sub_T; start += 32, z += n_heads) {
             if (mm(128, 64, 128, &z->wu[0][0], 192, ssm_state, 128, &z->wu[0][0] + 128, 192, n_heads, true, true, true) != CUBLAS_STATUS_SUCCESS)
                 return false;
@@ -2255,9 +2336,14 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
 }
 
 // Multi-block 11-bit parallel radix Top-K for long-context decode (kv_len up to 262,144+ in ~20 us!)
-// topk_scratch layout: [0..2047] g_hist, [2048..2051] g_meta {bound_bin, rem, out_cnt, cand_cnt}, [2052..] g_cand_idx
+// topk_scratch layout per query row r (row stride rs words): [0..2047] g_hist, [2048..2051] g_meta {bound_bin, rem,
+// out_cnt, cand_cnt}, [2052..] g_cand_idx. Row r scores keys [0, kv_len0 + r) (causal), row stride ss in scores.
 __global__ void __launch_bounds__(256, 2)
-k_dsa_hist11(const float* __restrict__ scores, int kv_len, uint32_t* __restrict__ g_hist) {
+k_dsa_hist11(const float* __restrict__ scores, int kv_len0, uint32_t* __restrict__ g_hist, int ss, int rs) {
+    const int r = blockIdx.y;
+    const int kv_len = kv_len0 + r;
+    scores += (int64_t)r * ss;
+    g_hist += (int64_t)r * rs;
     __shared__ uint32_t s_hist[2048];
     for (int b = threadIdx.x; b < 2048; b += blockDim.x) s_hist[b] = 0;
     __syncthreads();
@@ -2276,15 +2362,21 @@ k_dsa_hist11(const float* __restrict__ scores, int kv_len, uint32_t* __restrict_
 }
 
 __global__ void __launch_bounds__(256, 2)
-k_dsa_find_bin11(const uint32_t* __restrict__ g_hist, uint32_t* __restrict__ g_meta, int topk) {
+k_dsa_find_bin11(uint32_t* __restrict__ g_hist, uint32_t* __restrict__ g_meta, int topk, int rs) {
     // 256-thread parallel coalesced load of 2048 bins (8 bins/thread, descending) -> ~2.5 us vs 62.5 us serial!
+    g_hist += (int64_t)blockIdx.x * rs;
+    g_meta += (int64_t)blockIdx.x * rs;
     __shared__ uint32_t s_h[2048];
     __shared__ uint32_t s_grp[256];
     const int tid = threadIdx.x;
     const uint4* g4 = reinterpret_cast<const uint4*>(g_hist);
     uint4* s4 = reinterpret_cast<uint4*>(s_h);
-    s4[tid]       = __ldg(g4 + tid);
-    s4[tid + 256] = __ldg(g4 + tid + 256);
+    s4[tid]       = g4[tid];
+    s4[tid + 256] = g4[tid + 256];
+    // leave the histogram zeroed for the next call (the scratch is zeroed once when it is allocated)
+    uint4* gw = reinterpret_cast<uint4*>(g_hist);
+    gw[tid]       = make_uint4(0u, 0u, 0u, 0u);
+    gw[tid + 256] = make_uint4(0u, 0u, 0u, 0u);
     __syncthreads();
 
     // Group tid covers bins [2047 - tid*8 .. 2040 - tid*8] in descending order
@@ -2319,8 +2411,14 @@ k_dsa_find_bin11(const uint32_t* __restrict__ g_hist, uint32_t* __restrict__ g_m
 }
 
 __global__ void __launch_bounds__(256, 4)
-k_dsa_emit11(const float* __restrict__ scores, int kv_len, int topk,
-             uint32_t* __restrict__ g_meta, int32_t* __restrict__ topk_out, uint32_t* __restrict__ g_cand) {
+k_dsa_emit11(const float* __restrict__ scores, int kv_len0, int topk,
+             uint32_t* __restrict__ g_meta, int32_t* __restrict__ topk_out, uint32_t* __restrict__ g_cand, int ss, int rs) {
+    const int r = blockIdx.y;
+    const int kv_len = kv_len0 + r;
+    scores += (int64_t)r * ss;
+    g_meta += (int64_t)r * rs;
+    g_cand += (int64_t)r * rs;
+    topk_out += (int64_t)r * topk;
     const uint32_t bound_bin = g_meta[0];
     const int stride = gridDim.x * blockDim.x;
     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < kv_len; j += stride) {
@@ -2337,7 +2435,12 @@ k_dsa_emit11(const float* __restrict__ scores, int kv_len, int topk,
 
 __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
                                uint32_t* __restrict__ g_meta, int32_t* __restrict__ topk_out,
-                               const uint32_t* __restrict__ g_cand) {
+                               const uint32_t* __restrict__ g_cand, int ss, int rs) {
+    const int r = blockIdx.x;
+    scores += (int64_t)r * ss;
+    g_meta += (int64_t)r * rs;
+    g_cand += (int64_t)r * rs;
+    topk_out += (int64_t)r * topk;
     const int tid = threadIdx.x;
     const uint32_t bound_bin = g_meta[0];
     const uint32_t rem0      = g_meta[1];
@@ -2420,6 +2523,9 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     } else
 #else
     (void)use_tc;
+    if (nc_dsa_indexer_scores_wmma(q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, idx_dim,
+                                   w_scale, stream)) {
+    } else
 #endif
     {
         dim3 grid((max_kv + 7) / 8, T);
@@ -2427,17 +2533,22 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
     }
 
-    if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
+    // Multi-block top-k for decode / MTP verify rows (T <= NC_DSA_TOPK_ROWS) at long context: each row has its own
+    // part of topk_scratch, rs = 2052 + max_kv words (the caller sizes it NC_DSA_TOPK_ROWS x (2052 + max_ctx) and zeroes
+// it once: k_dsa_find_bin11 clears each histogram after reading it).
+    static const int multi_rows = [] { const char* e = std::getenv("NC_DSA_MULTI_ROWS"); return e ? std::atoi(e) : NC_DSA_TOPK_ROWS; }();
+    if (T <= multi_rows && pos_start + 1 > 8192 && pos_start + 1 > topk && topk_scratch != nullptr) {
+        const int rs = 2052 + max_kv;
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
         uint32_t* g_cand = topk_scratch + 2052;
-        cudaMemsetAsync(g_hist, 0, 2048 * sizeof(uint32_t), stream);
         int nb = (max_kv + 4095) / 4096;
         if (nb > 82) nb = 82;
-        k_dsa_hist11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, g_hist);
-        k_dsa_find_bin11<<<1, 256, 0, stream>>>(g_hist, g_meta, topk);
-        k_dsa_emit11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
-        k_dsa_finish11<<<1, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand);
+        const int kv0 = pos_start + 1;
+        k_dsa_hist11<<<dim3(nb, T), 256, 0, stream>>>(score_scratch, kv0, g_hist, max_kv, rs);
+        k_dsa_find_bin11<<<T, 256, 0, stream>>>(g_hist, g_meta, topk, rs);
+        k_dsa_emit11<<<dim3(nb, T), 256, 0, stream>>>(score_scratch, kv0, topk, g_meta, topk_out, g_cand, max_kv, rs);
+        k_dsa_finish11<<<T, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand, max_kv, rs);
     } else {
         k_dsa_radix_topk<<<T, 256, 0, stream>>>(
             score_scratch, max_kv, topk_out, pos_start, topk);

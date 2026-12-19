@@ -1339,7 +1339,8 @@ static bool test_mqa16_and_256k_dsa_topk() {
     uint32_t *dscr = nullptr;
     cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
     cudaMalloc(&dsc, (size_t)KV * 4); cudaMalloc(&dtop, (size_t)TOPK * 4);
-    cudaMalloc(&dscr, ((size_t)2052 + KV) * 4);
+    cudaMalloc(&dscr, (size_t)NC_DSA_TOPK_ROWS * ((size_t)2052 + KV) * 4);
+    cudaMemset(dscr, 0, (size_t)NC_DSA_TOPK_ROWS * ((size_t)2052 + KV) * 4);   // the engine zeroes it once at load
     cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
@@ -1364,6 +1365,49 @@ static bool test_mqa16_and_256k_dsa_topk() {
     }
     std::printf("[PASS/CHECK] 256K DSA 11-bit parallel radix Top-2048 over 65536 tokens: bad=%d\n", bad);
     if (bad != 0) ok = false;
+
+    // 3) The same top-k for an MTP verify step: 3 query rows at the end of the cache (row r sees KV - 2 + r keys), run
+    //    twice (the histograms clear themselves), against the exact top-k of each row's scores.
+    {
+        const int TR = 3, pos0 = KV - TR;
+        std::vector<uint16_t> hq3((size_t)TR * IH * ID), hw3((size_t)TR * IH);
+        for (auto& x : hq3) x = f32_to_bf16(dist(rng));
+        for (auto& x : hw3) x = f32_to_bf16(0.2f + std::abs(dist(rng)));
+        __nv_bfloat16 *dq3 = nullptr, *dw3 = nullptr;
+        float* dsc3 = nullptr;
+        int32_t* dtop3 = nullptr;
+        cudaMalloc(&dq3, hq3.size() * 2); cudaMalloc(&dw3, hw3.size() * 2);
+        cudaMalloc(&dsc3, (size_t)TR * KV * 4); cudaMalloc(&dtop3, (size_t)TR * TOPK * 4);
+        cudaMemcpy(dq3, hq3.data(), hq3.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw3, hw3.data(), hw3.size() * 2, cudaMemcpyHostToDevice);
+        int bad3 = 0;
+        for (int rep = 0; rep < 2; ++rep) {
+            cudaMemset(dtop3, 0xff, (size_t)TR * TOPK * 4);
+            nc_dsa_indexer_topk(dq3, dw3, dk, dsc3, dtop3, pos0, TR, IH, ID, TOPK, nullptr, dscr);
+            cudaDeviceSynchronize();
+            std::vector<float> sc3((size_t)TR * KV);
+            std::vector<int32_t> top3((size_t)TR * TOPK);
+            cudaMemcpy(sc3.data(), dsc3, sc3.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(top3.data(), dtop3, top3.size() * 4, cudaMemcpyDeviceToHost);
+            for (int r = 0; r < TR; ++r) {
+                const int kv_len = pos0 + r + 1;
+                std::vector<float> row(sc3.begin() + (size_t)r * KV, sc3.begin() + (size_t)r * KV + kv_len);
+                std::vector<float> srt = row;
+                std::nth_element(srt.begin(), srt.begin() + (TOPK - 1), srt.end(), std::greater<float>());
+                const float kth3 = srt[TOPK - 1];
+                std::vector<uint8_t> seen3((size_t)kv_len, 0);
+                for (int i = 0; i < TOPK; ++i) {
+                    const int j = top3[(size_t)r * TOPK + i];
+                    if (j < 0 || j >= kv_len || seen3[(size_t)j] || row[(size_t)j] < kth3) bad3++;
+                    else seen3[(size_t)j] = 1;
+                }
+            }
+        }
+        std::printf("[%s] DSA multi-block Top-2048 for 3 verify rows (kv %d..%d), 2 runs: bad=%d\n",
+                    bad3 == 0 ? "PASS" : "FAIL", pos0 + 1, pos0 + TR, bad3);
+        if (bad3 != 0) ok = false;
+        cudaFree(dq3); cudaFree(dw3); cudaFree(dsc3); cudaFree(dtop3);
+    }
     cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(dsc); cudaFree(dtop); cudaFree(dscr);
     return ok;
 }
@@ -2210,6 +2254,46 @@ static bool test_dsa_indexer_tc_parity() {
     std::vector<int32_t> href((size_t)T * K), htc((size_t)T * K);
     cudaMemcpy(href.data(), d_top_ref, href.size() * 4, cudaMemcpyDeviceToHost);
     cudaMemcpy(htc.data(),  d_top_tc,  htc.size() * 4,  cudaMemcpyDeviceToHost);
+    bool scores_ok = true;
+    // Against fp64 scores on the CPU for some rows: the score error, and the top-k set (an index whose exact score is
+    // below the exact k-th by more than the score tolerance counts as wrong).
+    {
+        std::vector<float> sc_row((size_t)kv_len);
+        const double w_scale = 1.0 / std::sqrt((double)(D * H));
+        double max_rel = 0.0;
+        int wrong = 0;
+        for (int t : {0, 31, 64, 200, 255}) {
+            const int q_pos = pos_start + t, n = q_pos + 1;
+            cudaMemcpy(sc_row.data(), d_sc + (size_t)t * kv_len, (size_t)n * 4, cudaMemcpyDeviceToHost);
+            std::vector<double> ex((size_t)n);
+            double max_abs = 0.0;
+            for (int j = 0; j < n; ++j) {
+                double tot = 0.0;
+                for (int h = 0; h < H; ++h) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d)
+                        dot += (double)bf16_to_f32(hq[((size_t)t * H + h) * D + d]) * bf16_to_f32(hk[(size_t)j * D + d]);
+                    tot += (double)bf16_to_f32(hw[(size_t)t * H + h]) * w_scale * std::max(0.0, dot);
+                }
+                ex[(size_t)j] = tot;
+                max_abs = std::max(max_abs, std::abs(tot));
+            }
+            double err = 0.0;
+            for (int j = 0; j < n; ++j) err = std::max(err, std::abs((double)sc_row[(size_t)j] - ex[(size_t)j]));
+            max_rel = std::max(max_rel, err / (max_abs + 1e-30));
+            std::vector<double> srt = ex;
+            std::nth_element(srt.begin(), srt.begin() + (K - 1), srt.end(), std::greater<double>());
+            const double kth = srt[K - 1];
+            for (int i = 0; i < K; ++i) {
+                const int j = htc[(size_t)t * K + i];
+                if (j < 0 || j >= n || ex[(size_t)j] < kth - 4.0 * err - 1e-6) wrong++;
+            }
+        }
+        const bool sc_ok = max_rel < 1e-5 && wrong == 0;
+        std::printf("[%s] DSA indexer prefill scores vs fp64 (5 rows, kv %d): max err / max score %.2e, top-k wrong %d\n",
+                    sc_ok ? "PASS" : "FAIL", kv_len, max_rel, wrong);
+        scores_ok = sc_ok;
+    }
     int mismatch = 0;
     for (int t = 0; t < T; ++t) {
         std::set<int32_t> sref(href.begin() + (size_t)t * K, href.begin() + (size_t)(t + 1) * K);
@@ -2234,7 +2318,7 @@ static bool test_dsa_indexer_tc_parity() {
     cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
     cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(d_sc); cudaFree(d_top_ref); cudaFree(d_top_tc);
 
-    bool pass = (mismatch <= T * 4);
+    bool pass = (mismatch <= T * 4) && scores_ok;
     std::printf("[%s] DSA Indexer WMMA TC (T=%d, kv=%d, K=%d): mismatch=%d | ref=%.3fms tc=%.3fms (%.2fx)\n",
                 pass ? "PASS/CHECK" : "FAIL", T, kv_len, K, mismatch, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
     return pass;
