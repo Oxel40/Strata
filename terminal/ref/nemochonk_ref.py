@@ -280,15 +280,30 @@ class GgufWeights:
         by_name = {t.name: t for t in self.rd.tensors if t.tensor_type not in plain}
         self.lin: dict[str, object] = {}        # checkpoint prefix (without .weight) -> tensor
         self.exp: dict[tuple[str, str], object] = {}   # (layers.N, w1|w2) -> 3D expert tensor
+        self.perm: dict[str, tuple[int, int, int]] = {}  # checkpoint prefix -> (householder, heads, rows per unit)
+        for gn, cn in (("output", "output"), ("token_embd", "tok_embeddings")):
+            t = by_name.pop(gn + ".weight", None)
+            if t is not None:
+                self.lin[cn] = t
         for b, blk in enumerate(cfg.blocks):
             ms, fs = f"layers.{blk['mixer_sub']}", f"layers.{blk['ffn_sub']}" if blk.get("ffn_sub") is not None else None
             names = {f"blk.{b}.attn_q": f"{ms}.attention.wq", f"blk.{b}.attn_k": f"{ms}.attention.wk",
                      f"blk.{b}.attn_v": f"{ms}.attention.wv", f"blk.{b}.attn_output": f"{ms}.attention.wo",
-                     f"blk.{b}.indexer.attn_q_b": f"{ms}.attention.indexer.wq_b"}
+                     f"blk.{b}.attn_gate": f"{ms}.attention.wo_gate",
+                     f"blk.{b}.ssm_alpha": f"{ms}.attention.w_decay", f"blk.{b}.ssm_beta": f"{ms}.attention.w_beta",
+                     f"blk.{b}.indexer.attn_q_b": f"{ms}.attention.indexer.wq_b",
+                     f"blk.{b}.indexer.attn_k": f"{ms}.attention.indexer.wk"}
+            if blk["mixer"] == "gdp":
+                # llama.cpp's converter stores these rows (householder, head, unit); the checkpoint (head, householder)
+                for cn, unit in ((f"{ms}.attention.wk", cfg.g_k), (f"{ms}.attention.wv", cfg.g_v),
+                                 (f"{ms}.attention.w_beta", 1)):
+                    self.perm[cn] = (cfg.g_hh, cfg.g_heads, unit)
             if fs is not None:
                 names.update({f"blk.{b}.ffn_up_shexp": f"{fs}.shared_experts.w1",
                               f"blk.{b}.ffn_down_shexp": f"{fs}.shared_experts.w2",
-                              f"blk.{b}.ffn_up": f"{fs}.ffn.ffn.w1", f"blk.{b}.ffn_down": f"{fs}.ffn.ffn.w2"})
+                              f"blk.{b}.ffn_up": f"{fs}.ffn.ffn.w1", f"blk.{b}.ffn_down": f"{fs}.ffn.ffn.w2",
+                              f"blk.{b}.ffn_latent_down": f"{fs}.routed_expert_down_proj",
+                              f"blk.{b}.ffn_latent_up": f"{fs}.routed_expert_up_proj"})
                 for g, w in (("ffn_up_exps", "w1"), ("ffn_down_exps", "w2")):
                     t = by_name.pop(f"blk.{b}.{g}.weight", None)
                     if t is not None:
@@ -308,7 +323,11 @@ class GgufWeights:
         if t is None:
             return None
         d = np.asarray(t.data)
-        return self._deq(d.reshape(d.shape[-2], d.shape[-1]), t.tensor_type)
+        w = self._deq(d.reshape(d.shape[-2], d.shape[-1]), t.tensor_type)
+        if prefix in self.perm:
+            hh, h, unit = self.perm[prefix]
+            w = w.reshape(hh, h, unit, -1).transpose(0, 1).reshape(w.shape)
+        return w
 
     def expert(self, layer: str, e: int, w: str) -> torch.Tensor | None:
         """Expert e's (out, in) slice of a (n_expert, out, in) tensor."""
@@ -349,6 +368,10 @@ class NemoChonkRef:
 
     # -- weights
     def w(self, name: str) -> torch.Tensor:
+        if self.gguf is not None and name.endswith(".weight"):
+            G = self.gguf.linear(name[: -len(".weight")])    # a quantized tensor of --weights-gguf
+            if G is not None:
+                return G
         return self.st.f32(name)
 
     def linear(self, x: torch.Tensor, prefix: str) -> torch.Tensor:

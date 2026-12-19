@@ -485,6 +485,26 @@ so the scale can be recomputed from the BF16 weights.
     rel 5e-7 (blk.1) and 5e-5 (blk.2) in `routed_out`; last-position logits are identical, and so is greedy. On the
     real model this flips near-ties: the reference's `capital` has top-2 gaps of 0.09 and 0.024 at tokens 61 and 63.
     So placement does change logits slightly, which M4's "placement must not change logits" rule forbids. Open for M4.
+- *Speed baseline* (2026-12-19, commit `2d0b908be`, RX 7800 XT / 7700X / 64 GB, factory paused, nothing else
+  running; `strata-nemochonk --bench --pp 512,4096,32768 --tg 128 --repeats 1 --ctx 33024 --expert-profile off`,
+  defaults otherwise: `--mtp 0`, `--promote 3`, KV BF16, chunk 256). The bench prompt is the engine's repeated
+  English+code text, so routing is easier than on real text; hit rates are from that prompt. One run each, not a
+  benchmark-protocol run (docs/BENCHMARK_PROTOCOL.md is written for Qwen3.8 over HTTP; there is no Nano profile).
+
+  | weights | quality KL | prefill 512 / 4K / 32K (tok/s) | decode (tok/s) | VRAM hits | dense in VRAM | expert slots/MoE | experts in RAM |
+  |---|---:|---|---:|---:|---:|---:|---:|
+  | official BF16+MXFP4 | 0 | 155 / 342 / 392 | 41.7–42.2 | 65–69 % | 7.38 GiB | 88 (17.2 %) | 44.6 GiB |
+  | APEX-I-Compact | 0.0401 | 144 / 445 / 515 | 60.3–61.9 | 75–80 % | 3.44 GiB | 149 (29.1 %) | 39.8 GiB |
+  | BK (ours, Q8_0 dense) | 0.0273 | 76 / 223 / 278 | 47.9–49.7 | 73–77 % | 5.05 GiB | 135 (26.4 %) | 37.8 GiB |
+  | BA (ours, IQ3 up) | 0.0259 | 63 / 167 / 205 | 34.5–36.4 | 74–77 % | 5.05 GiB | 135 (26.4 %) | 37.8 GiB |
+  | GA (ours, 3.3 bpw, fit dense) | 0.0386 | 47 / 118 / 146 | 27.6–30.3 | 68–74 % | 7.48 GiB | 111 (21.7 %) | 34.6 GiB |
+
+  - i-quants are slow in this engine: BA differs from BK only in IQ3_S/IQ3_XXS up-projections and decodes 27 %
+    slower. (The CPU pool has no AVX2 i-quant dot kernels, M4.)
+  - The dense part costs decode time: it is read for every token. APEX's 1.6 GiB smaller dense part is about
+    3.4 ms of its 16.4 ms per token at ~500 GB/s (unconfirmed estimate from sizes).
+  - Prefill on K-quant experts is slower than on MXFP4; APEX's K-quant blocks are all Q3_K/Q3_K and it still
+    prefills fast, so Q2_K (in BK's down projections) is the likely slow kernel (unconfirmed).
 - *Python parser tests*: `terminal/tests/test_setup_nemochonk.py`, 23 passed (dialect, `[THINK]`,
   `[TOOL_CALLS]`/`[ARGS]`, malformed args, `render_v15_prompt` vs `nc_tekken.hpp`). #10138's review point about
   `[CALLS]` is fixed in the merged dialect (both tags are parsed).
