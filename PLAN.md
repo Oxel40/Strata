@@ -548,16 +548,22 @@ so the scale can be recomputed from the BF16 weights.
 
   | GGUF | file | experts (up/down) | rest | llama.cpp KL / same top / PPL ratio | engine KL / top-1 / p99 |
   |---|---:|---|---|---|---|
-  | M1 fit test (ours, no imatrix) | 38.6 GB | Q3_K / Q3_K+Q2_K, 3.29 bpw | Q8_0 + BF16 | 0.0622 / 91.19 % / 1.027 | 0.0589 / 90.33 % / 0.568 |
+  | M1 fit test (ours, no imatrix) | 46.1 GB | Q3_K / Q3_K+Q2_K, 3.29 bpw | Q8_0 + BF16 | 0.0622 / 91.19 % / 1.027 | 0.0589 / 90.33 % / 0.568 |
   | ggml-org Q2_K | 44.2 GB | Q2_K / MXFP4 everywhere, 3.44 bpw | Q8_0 | 0.2289 / 83.31 % / 1.189 | (engine refuses the mixed pair) |
   | mudler APEX-I-Compact | 46.2 GB | MXFP4 in 12 blocks, Q3_K/Q3_K in 16, 3.79 bpw | Q6_K/Q4_K | 0.0424 / 92.12 % / 1.026 | 0.0401 / 92.15 % / 0.345 |
 
   - ggml-org's Q2_K puts the 2.6 bpw on `ffn_up_exps` and keeps the down projection exact; it is far worse than
     the fit test at 5.6 GB more. The engine takes a block's experts only both MXFP4 or both K/i-quants, so it cannot
     load that file; `nc_qsens.py alloc` therefore picks one (up, down) pair per block under the same rule.
-  - APEX-I-Compact is the reference to beat, but it is 7.6 GB larger than our 3.3 bpw target (38 GB, which is what
-    fits 64 GB RAM with the page cache and the OS). The fair comparisons are ours at 3.3 bpw against the fit test,
-    and ours at APEX's size against APEX.
+  - **APEX-I-Compact is the same file size as the fit test and better** (KL 0.042 vs 0.062). The bytes are split
+    differently: the fit test has 37.1 GB of experts and 8.9 GB of dense weights (BF16 GDP projections, head and
+    embedding; Q8_0 `qscale` linears); APEX has 42.7 GB of experts (3.79 bpw) and 3.5 GB of dense weights (Q6_K
+    head, shared expert and dense FFN; Q4_K attention and embedding). So at equal size, bits are worth more in the
+    experts than in the dense part, as long as the dense part's own cost stays small.
+  - Our budget stays as decided (experts 3.3 bpw, dense exact, 1.7). The comparison that counts for it is ours
+    against the fit test at the same budget. Measured below as well: what the dense part costs at Q8_0 and at
+    APEX's Q6_K/Q4_K (experts kept MXFP4, so only the dense part differs). With those numbers the dense/expert split
+    is a choice for the user (fewer dense bytes also means more experts in VRAM, see M4).
 
 ### M4: Expert placement by routing profile
 
