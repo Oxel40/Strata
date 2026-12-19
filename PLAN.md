@@ -564,6 +564,42 @@ so the scale can be recomputed from the BF16 weights.
     against the fit test at the same budget. Measured below as well: what the dense part costs at Q8_0 and at
     APEX's Q6_K/Q4_K (experts kept MXFP4, so only the dense part differs). With those numbers the dense/expert split
     is a choice for the user (fewer dense bytes also means more experts in VRAM, see M4).
+- *Dense part alone* (experts kept MXFP4; KL / top-1 vs the official weights on the quality set):
+
+  | dense part | dense size | from the raw BF16 GGUF | from the qscale-patched GGUF |
+  |---|---:|---|---|
+  | fit test's (BF16 GDP/head/embedding, Q8_0 qscale linears) | 8.9 GB | 0.00489 / 97.20 % | **0.00214 / 98.16 %** |
+  | all Q8_0 (head and embedding too) | 5.5 GB | 0.00505 / 96.74 % | 0.00253 / 97.78 % |
+  | APEX's Q6_K/Q4_K | 3.5 GB | 0.01654 / 94.75 % | |
+
+  Most of the dense part's error was the converter keeping the 104 qscale linears as raw BF16. Mistral serves them
+  E4M3-rounded (rule 6). `tools/nc_gguf_qscale.py` writes the round trip into the BF16 GGUF
+  (`official-gguf/nano-mxfp4-bf16-qs.gguf`; all 104 tensors checked bit for bit against the checkpoint first). On the
+  tiny model the engine on the patched GGUF passes every strict gate (KL 4.1e-6); the unpatched one fails from
+  `blk.0.ffn_out` on. After the patch, BF16 for the rest of the dense part is worth only 0.0004 KL over Q8_0.
+- *Allocation, first try* (`nc_qsens.py sens` on the held-out text with the imatrix, then the knapsack on `err`):
+  candidate A (3.30 bpw) measured KL 0.0588, the same as the fit test, and worse than one pair everywhere (U:
+  IQ3_XXS up / Q3_K down, 3.25 bpw, KL 0.0557). The error relative to the streams treats every block alike, but it
+  does not say how much of a block's error reaches the output.
+- *Calibration against the output* (`nc_qsens.py gain`): seven GGUFs, each with Q3_K/Q2_K in one group of 4 blocks
+  and MXFP4 elsewhere. Extra KL per group: 0.0046 (blocks 3–7), 0.0087, 0.0127, 0.0080, 0.0086, 0.0087, 0.0065
+  (33–37). Per unit of `err`, the late groups cost up to 13x more (gain 5.9e-3 for blocks 3–7, 7.5e-2 for 28–32).
+  `alloc --gain` minimises the predicted KL. The prediction is within 2 % for K-quants; with i-quants it comes out
+  8–15 % low.
+- **Results** (all from the patched GGUF unless marked; same imatrix; quality set; reference = official weights):
+
+  | GGUF | file | experts | dense | KL | KL p99 | top-1 | PPL (ref 3.537) |
+  |---|---:|---|---|---:|---:|---:|---:|
+  | fit test (raw, no imatrix) | 46.07 GB | Q3_K / Q3_K+Q2_K, 3.29 bpw | fit | 0.0589 | 0.568 | 90.33 % | 3.641 |
+  | A (raw) | 46.15 GB | stream-relative alloc, 3.30 | fit | 0.0588 | 0.490 | 90.15 % | 3.661 |
+  | U (raw) | 45.59 GB | IQ3_XXS / Q3_K, 3.25 | fit | 0.0557 | 0.490 | 90.59 % | 3.678 |
+  | GK | 46.07 GB | calibrated, K-quants + MXFP4 in 6 blocks, 3.29 | fit | 0.0414 | 0.364 | 91.83 % | 3.621 |
+  | **GA** | 46.12 GB | calibrated, IQ3_S/IQ3_XXS up, Q2_K/Q3_K down, MXFP4 in 6 blocks, 3.30 | fit | **0.0386** | 0.346 | 92.15 % | 3.597 |
+  | **BK** | 46.03 GB | calibrated, K-quants + MXFP4 in 13 blocks, 3.60 | all Q8_0 | **0.0273** | 0.229 | 93.39 % | 3.580 |
+  | APEX-I-Compact (published) | 46.19 GB | MXFP4 in 12 blocks, Q3_K/Q3_K, 3.79 | Q6_K/Q4_K | 0.0401 | 0.345 | 92.15 % | 3.596 |
+
+  GA is the decided budget (experts 3.3 bpw, dense as in 1.7) and beats APEX at the same size. BK keeps the file
+  size and moves 3.45 GB from the dense part to the experts; it is 32 % below APEX's KL.
 
 ### M4: Expert placement by routing profile
 
