@@ -884,6 +884,51 @@ static void bench_mxfp4_grouped_wide() {
     cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc); cudaFree(d_tok); cudaFree(d_wt); cudaFree(d_grp); cudaFree(d_w);
 }
 
+// NC_BENCH_CPU=1: the CPU expert pool on decode-shaped MXFP4 work (n experts x 1 token, Nano shape).
+static void bench_cpu_mxfp4_decode() {
+    if (!std::getenv("NC_BENCH_CPU")) return;
+    std::mt19937 rng(8);
+    std::uniform_int_distribution<int> byte(0, 255), ex(118, 126);
+    const int L = 768, I = 4096, NE = 64;
+    struct Ex { std::vector<uint8_t> p1, s1, p2, s2; };
+    std::vector<Ex> xs((size_t)NE);
+    for (auto& x : xs) {
+        x.p1.resize((size_t)I * L / 2); x.s1.resize((size_t)I * L / 32); x.p2.resize((size_t)L * I / 2); x.s2.resize((size_t)L * I / 32);
+        for (auto& v : x.p1) v = (uint8_t)byte(rng);
+        for (auto& v : x.p2) v = (uint8_t)byte(rng);
+        for (auto& v : x.s1) v = (uint8_t)ex(rng);
+        for (auto& v : x.s2) v = (uint8_t)ex(rng);
+    }
+    std::vector<float> lat((size_t)4 * L), out((size_t)4 * L);
+    for (auto& v : lat) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    const double eb = (double)(xs[0].p1.size() + xs[0].s1.size() + xs[0].p2.size() + xs[0].s2.size());
+    for (int nthr : {13, 8}) {
+        CpuMxfp4Pool pool(nthr);
+        for (int n : {1, 3, 6}) {
+            const int reps = 300;
+            int ec = 0;
+            double t = 0;
+            for (int r = 0; r < reps; ++r) {
+                std::vector<CpuExpertGroup> gs((size_t)n);
+                for (int j = 0; j < n; ++j) {
+                    auto& cg = gs[(size_t)j];
+                    const Ex& x = xs[(size_t)(ec++ % NE)];
+                    cg.fmt = ExpertFmt::MXFP4;
+                    cg.w1_packed = x.p1.data(); cg.w1_scale = x.s1.data(); cg.w2_packed = x.p2.data(); cg.w2_scale = x.s2.data();
+                    cg.count = 1; cg.token_idx[0] = 0; cg.weight[0] = 0.3f;
+                }
+                std::fill(out.begin(), out.end(), 0.0f);
+                const auto t0 = std::chrono::steady_clock::now();
+                pool.run_groups(gs.data(), n, lat.data(), out.data(), 1, L, I, 16.0f);
+                t += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            }
+            const double us = t / reps;
+            std::printf("[BENCH] CPU pool %2d threads, %d MXFP4 experts x 1 token: %7.1f us (%.1f GB/s of weights)\n",
+                        nthr, n, us, n * eb / (us * 1e3));
+        }
+    }
+}
+
 // NC_BENCH_CPU=1: time the CPU expert pool on decode-shaped work (n Q3_K experts x 1 token, Nano shape).
 static void bench_cpu_kquant_decode() {
     if (!std::getenv("NC_BENCH_CPU")) return;
@@ -2507,6 +2552,58 @@ static bool test_sampling_dist_prefix_sort() {
     return ok;
 }
 
+// The MTP sampled verify takes the GPU filter's candidates (k_filter_logits_f32 at half the min_p) instead of the
+// whole row. nc_sampling_dist_from_cands must then give exactly the distribution nc_sampling_dist gives on the row.
+static bool test_sampling_dist_from_gpu_cands() {
+    std::mt19937_64 rng(91);
+    const int V = 262144, MAXC = 1024;
+    std::vector<float> lg((size_t)V);
+    const NcSamplingParams cases[] = {{1.0f, 0.95f, 0.005f, 20}, {1.0f, 0.95f, 0.005f, 0}, {0.7f, 1.0f, 0.02f, 0},
+                                      {1.0f, 0.8f, 0.1f, 5}};
+    float *d_lg = nullptr, *d_max = nullptr, *d_val = nullptr;
+    int32_t *d_cnt = nullptr, *d_id = nullptr;
+    cudaMalloc(&d_lg, (size_t)V * sizeof(float));
+    cudaMalloc(&d_max, 64 * sizeof(float));
+    cudaMalloc(&d_val, MAXC * sizeof(float));
+    cudaMalloc(&d_cnt, sizeof(int32_t));
+    cudaMalloc(&d_id, (MAXC + 64) * sizeof(int32_t));
+    bool ok = true;
+    int checked = 0, fallback = 0;
+    for (int trial = 0; trial < 4; ++trial) {
+        std::normal_distribution<float> nd(0.0f, 1.5f + trial);
+        for (auto& x : lg) x = nd(rng);
+        for (int j = 0; j < 40; ++j) lg[(size_t)(rng() % V)] += 8.0f + (float)(j % 7);   // a peaked head
+        lg[777] = lg[(size_t)(rng() % V)] = 20.0f;                                          // a tie at the top
+        cudaMemcpy(d_lg, lg.data(), (size_t)V * sizeof(float), cudaMemcpyHostToDevice);
+        for (const auto& sp : cases) {
+            NcSamplingDist ref, got;
+            nc_sampling_dist(lg.data(), V, sp, ref);
+            nc_filter_logits_f32(d_lg, V, sp.temp, 0.5f * sp.min_p, d_max, d_cnt, d_val, d_id, MAXC, nullptr);
+            int32_t cnt = 0;
+            cudaMemcpy(&cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+            if (cnt <= 0 || cnt > MAXC) { ++fallback; continue; }
+            std::vector<float> v((size_t)cnt);
+            std::vector<int32_t> id((size_t)cnt);
+            cudaMemcpy(v.data(), d_val, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(id.data(), d_id, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost);
+            std::vector<std::pair<float, int>> c((size_t)cnt);
+            for (int i = 0; i < cnt; ++i) c[(size_t)i] = {v[(size_t)i], id[(size_t)i]};
+            nc_sampling_dist_from_cands(c, sp, got);
+            ++checked;
+            if (got.ids != ref.ids || got.w != ref.w || got.total != ref.total || got.greedy != ref.greedy) {
+                ok = false;
+                std::printf("  trial %d (T %.1f p %.2f min_p %.3f k %d): %zu vs %zu ids\n", trial, sp.temp, sp.top_p,
+                            sp.min_p, sp.top_k, got.ids.size(), ref.ids.size());
+            }
+        }
+    }
+    cudaFree(d_lg); cudaFree(d_max); cudaFree(d_val); cudaFree(d_cnt); cudaFree(d_id);
+    ok = ok && checked >= 8;
+    std::printf("[%s] sampling distribution from the GPU min_p candidates == from the full row (%d cases bit-identical, "
+                "%d over %d candidates)\n", ok ? "PASS" : "FAIL", checked, fallback, MAXC);
+    return ok;
+}
+
 static bool test_mtp_spec_sampling_chain() {
     const int V = 8, L = 3;
     const long N = 1000000;
@@ -2975,6 +3072,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (std::getenv("NC_BENCH_ONLY")) {           // only the NC_BENCH_* timings, no tests
         bench_cpu_kquant_decode();
+        bench_cpu_mxfp4_decode();
         bench_mxfp4_grouped_wide();
         return 0;
     }
@@ -3013,6 +3111,7 @@ int main() {
     bench_cpu_kquant_decode();
     bench_mxfp4_grouped_wide();
     ok &= test_sampling_dist_prefix_sort();
+    ok &= test_sampling_dist_from_gpu_cands();
     ok &= test_kquant_grouped_wide_parity();
     ok &= test_mxfp4_grouped_wide_parity();
     ok &= test_tekken_consecutive_turns();

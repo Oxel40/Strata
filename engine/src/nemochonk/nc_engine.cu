@@ -5055,20 +5055,50 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             out_tokens.push_back(target_ids[(size_t)draft_ids.size()]);
         }
     } else {
-        // Speculative sampling instead of greedy verification (nc_sampling.hpp). Logit rows are copied one at a time,
-        // so a rejected draft skips the rows behind it.
+        // Speculative sampling instead of greedy verification (nc_sampling.hpp), one row at a time, so a rejected
+        // draft skips the rows behind it. With a min_p cut the GPU filters the row (half the min_p: a superset of the
+        // host's candidates) and only the candidates come back; nc_sampling_dist_from_cands then gives the same
+        // distribution as the full row. More than SPEC_CANDS candidates, or no min_p: the full row is copied.
         const int V = cfg_.vocab_size;
+        constexpr int SPEC_CANDS = 1024;
         std::vector<float>& row = impl_->h_spec_logits;
-        row.resize((size_t)V);
         std::string copy_err;
-        auto target_logits = [&](int i) -> const float* {
-            cudaError_t ce = cudaMemcpyAsync(row.data(), gl.d_logits + (size_t)i * V, (size_t)V * sizeof(float),
-                                             cudaMemcpyDeviceToHost, gl.stream);
+        const bool use_filter = sp->temp > 0.0f && sp->min_p > 0.0f && sp->min_p < 1.0f &&
+                                gl.d_cand_cnt != nullptr && gl.d_cand_val != nullptr && gl.d_cand_id != nullptr;
+        std::vector<std::pair<float, int>> cands;
+        std::vector<float> cvals;
+        std::vector<int32_t> cids;
+        auto target_dist = [&](int i, NcSamplingDist& d) -> bool {
+            const float* lg = gl.d_logits + (size_t)i * V;
+            cudaError_t ce = cudaSuccess;
+            if (use_filter) {
+                nc_filter_logits_f32(lg, V, sp->temp, 0.5f * sp->min_p, gl.d_argmax_val, gl.d_cand_cnt,
+                                     gl.d_cand_val, gl.d_cand_id, SPEC_CANDS, gl.stream);
+                int32_t cnt = 0;
+                ce = cudaMemcpyAsync(&cnt, gl.d_cand_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+                if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
+                if (ce == cudaSuccess && cnt > 0 && cnt <= SPEC_CANDS) {
+                    cvals.resize((size_t)cnt);
+                    cids.resize((size_t)cnt);
+                    ce = cudaMemcpyAsync(cvals.data(), gl.d_cand_val, (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
+                    if (ce == cudaSuccess) ce = cudaMemcpyAsync(cids.data(), gl.d_cand_id, (size_t)cnt * sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
+                    if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
+                    if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return false; }
+                    cands.resize((size_t)cnt);
+                    for (int c = 0; c < cnt; ++c) cands[(size_t)c] = {cvals[(size_t)c], cids[(size_t)c]};
+                    nc_sampling_dist_from_cands(cands, *sp, d);
+                    return true;
+                }
+                if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return false; }
+            }
+            row.resize((size_t)V);
+            ce = cudaMemcpyAsync(row.data(), lg, (size_t)V * sizeof(float), cudaMemcpyDeviceToHost, gl.stream);
             if (ce == cudaSuccess) ce = cudaStreamSynchronize(gl.stream);
-            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return nullptr; }
-            return row.data();
+            if (ce != cudaSuccess) { copy_err = cudaGetErrorString(ce); return false; }
+            nc_sampling_dist(row.data(), V, *sp, d);
+            return true;
         };
-        accepted = nc_spec_verify_drafts(draft_ids, V, *sp, target_logits, *rng, out_tokens);
+        accepted = nc_spec_verify_drafts_dist(draft_ids, target_dist, *rng, out_tokens);
         if (accepted < 0) {
             err = "MTP speculative sampling: logits copy failed: " + copy_err;
             return false;
