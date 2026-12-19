@@ -38,7 +38,7 @@ struct NcEngineOpts {
     // Prefill expert streaming: a chunk of at least stream_min_chunk tokens copies the experts it routes to that are
     // not in VRAM from (pinned) RAM into a VRAM ring and runs them on the GPU; the experts with the fewest rows stay on
     // the CPU, as many as finish within the copy time (stream_cpu_us per row against stream_gbps). 0 = off.
-    int stream_min_chunk = 512;         // --stream-experts N
+    int stream_min_chunk = 32;          // --stream-experts N (32 is the floor: short prompts gain most, 139 -> 225 tok/s)
     int stream_ring_mb = 256;           // --stream-ring MB: VRAM for the ring (4 parts)
     double stream_cpu_us = 40.0;        // --stream-cpu-us: CPU time per (token, expert) row, for the split
     double stream_gbps = 25.0;          // --stream-gbps: host-to-GPU bandwidth, for the split

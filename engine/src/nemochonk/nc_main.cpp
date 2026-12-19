@@ -124,7 +124,7 @@ void print_usage() {
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
-        "  --stream-experts N     Prefill chunks of N+ tokens stream non-resident experts to the GPU (default: 512, 0 = off)\n"
+        "  --stream-experts N     Prefill chunks of N+ tokens stream non-resident experts to the GPU (default: 32, the minimum; 0 = off)\n"
         "  --stream-ring MB       VRAM for the expert stream ring (default: 256)\n"
         "  --stream-cpu-us X      CPU cost per (token, expert) row for the CPU/stream split (default: 40)\n"
         "  --stream-gbps X        Host-to-GPU bandwidth for the CPU/stream split (default: 25)\n"
