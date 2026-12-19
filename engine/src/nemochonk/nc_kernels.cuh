@@ -311,7 +311,7 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false, bool wide = false);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
@@ -340,7 +340,18 @@ void nc_kquant_experts_gpu_grouped(
     uint8_t* inter_act_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream, bool wide = false);
+
+// The grouped K-quant experts have a matrix-core path for groups of up to 64 rows (`wide`, gfx11; NC_WMMA_MOE=0
+// turns it off). Groups for it may hold up to 64 tasks; without it at most 8 per group are efficient.
+bool nc_kquant_grouped_wide(NcQuantType w1_qt, NcQuantType w2_qt, int latent_dim, int inter_dim);
+// The same for OCP MXFP4 experts (bf16 matrix cores; NC_WMMA_MXFP4=0 turns it off). The launch returns false when
+// the path is not there, and the caller runs its own kernels.
+bool nc_mxfp4_grouped_wide(int latent_dim, int inter_dim);
+bool nc_mxfp4_grouped_wide_launch(const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups,
+                                  const int32_t* d_group_tok_ids, const float* d_group_weights,
+                                  __nv_bfloat16* inter_scratch, float* latent_accum, int latent_dim, int inter_dim,
+                                  float clamp_scale, cudaStream_t stream);
 
 // ---- Native CUDA Strata S_K (S4_K / S3_K / S2_K) fwht64 + Q8_1_G64 + DP4A GEMV ----
 struct NcBlockQ8_1_G64 {

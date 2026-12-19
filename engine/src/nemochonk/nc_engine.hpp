@@ -35,6 +35,13 @@ struct NcEngineOpts {
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
     std::string expert_profile = "auto"; // --expert-profile PATH|auto|off: hot-expert preloading profile
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
+    // Prefill expert streaming: a chunk of at least stream_min_chunk tokens copies the experts it routes to that are
+    // not in VRAM from (pinned) RAM into a VRAM ring and runs them on the GPU; the experts with the fewest rows stay on
+    // the CPU, as many as finish within the copy time (stream_cpu_us per row against stream_gbps). 0 = off.
+    int stream_min_chunk = 512;         // --stream-experts N
+    int stream_ring_mb = 256;           // --stream-ring MB: VRAM for the ring (4 parts)
+    double stream_cpu_us = 40.0;        // --stream-cpu-us: CPU time per (token, expert) row, for the split
+    double stream_gbps = 25.0;          // --stream-gbps: host-to-GPU bandwidth, for the split
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
@@ -59,6 +66,8 @@ struct NcStats {
     uint64_t peer_expert_hits = 0;
     uint64_t cpu_expert_misses = 0;
     uint64_t lru_promotions = 0;
+    uint64_t stream_experts = 0;        // experts copied to the GPU stream ring (prefill)
+    uint64_t stream_rows = 0;           // (token, expert) rows they ran
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
     uint64_t mtp_steps = 0;
@@ -70,6 +79,7 @@ struct NcStats {
 
     void reset() {
         total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
+        stream_experts = stream_rows = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;

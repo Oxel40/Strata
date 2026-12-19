@@ -3918,8 +3918,12 @@ void nc_mxfp4_experts_gpu_grouped(
     const int32_t* d_group_tok_ids, const float* d_group_weights,
     __nv_bfloat16* inter_scratch, float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
-    bool use_tc) {
+    bool use_tc, bool wide) {
     if (n_groups <= 0) return;
+    if (wide && nc_mxfp4_grouped_wide_launch(latent_in, d_groups, n_groups, d_group_tok_ids, d_group_weights,
+                                             inter_scratch, latent_accum, latent_dim, inter_dim, clamp_scale, stream)) {
+        return;
+    }
 #if NC_HAVE_MXFP4_TC
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         dim3 g1((inter_dim + 31) / 32, n_groups);

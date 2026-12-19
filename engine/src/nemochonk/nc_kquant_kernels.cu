@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <type_traits>
 
 namespace strata::nemochonk {
@@ -1878,6 +1880,406 @@ void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t tot
     }
 }
 
+
+// ============================================================================
+// gfx11 (RDNA3) matrix-core grouped experts for prefill: Q3_K weights x the Q8 activation images.
+// A work group takes one group (one expert, at most NC_WM_TOK token rows) and NC_WM_ROWS output rows. Per K step of
+// 128 it decodes the weight tile into LDS as f16 values sc*q (exact: |sc*q| <= 128), and the activation tile as f16
+// int8 values (exact). Two 16x16x16 WMMAs give the exact integer sum of one 32-element activation block (|sum| < 2^24),
+// which is scaled by the block's activation scale, and the K step's sum by the superblock's d: the dp4a kernels'
+// arithmetic, summed in another order.
+// ============================================================================
+#if defined(STRATA_USE_HIP)
+constexpr int NC_WM_ROWS = 128;
+constexpr int NC_WM_TOK  = 64;
+constexpr int NC_WM_K    = 128;
+constexpr int NC_WM_KP   = NC_WM_K + 8;     // halfs per LDS row (pad against bank conflicts)
+
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+#define NC_WM_DEVICE 1
+typedef _Float16 nc_wm_h16 __attribute__((ext_vector_type(16)));
+typedef float    nc_wm_f8  __attribute__((ext_vector_type(8)));
+#endif
+
+struct alignas(16) NcWmSmem {
+    _Float16 w[NC_WM_ROWS][NC_WM_KP];       // 34,816 B; the W1 epilogue reuses it as float[NC_WM_TOK][NC_WM_ROWS + 1]
+    _Float16 x[NC_WM_TOK][NC_WM_KP];        // 17,408 B
+    float    da[NC_WM_TOK][NC_WM_K / 32];
+    float    d[NC_WM_ROWS];
+    int32_t  src[NC_WM_TOK];                // activation image row per token slot (-1 = empty)
+};
+
+#if defined(NC_WM_DEVICE)
+// Rows [row0, row0 + 128) of a Q3_K matrix with row stride rb, K columns [k0, k0 + 128): s.w = sc*q, s.d = d.
+__device__ __forceinline__ void nc_wm_load_q3k(NcWmSmem& s, const uint8_t* __restrict__ W, size_t rb, int row0,
+                                               int n_rows, int k0) {
+    const int r = threadIdx.x >> 1, h = threadIdx.x & 1;
+    _Float16* dst = &s.w[r][0];
+    if (row0 + r >= n_rows) {
+        #pragma unroll
+        for (int q = 0; q < 4; ++q)
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) dst[32 * q + 16 * h + j] = (_Float16)0.0f;
+        if (h == 0) s.d[r] = 0.0f;
+        return;
+    }
+    const uint8_t* p = W + (size_t)(row0 + r) * rb + (size_t)(k0 >> 8) * 110u;
+    const int n = (k0 & 255) >> 7;
+    uint8_t hm[16], qs[16];
+    #pragma unroll
+    for (int j = 0; j < 16; j += 2) {
+        const uint16_t a = ld_u16(p + 16 * h + j);
+        const uint16_t b = ld_u16(p + 32 + 32 * n + 16 * h + j);
+        hm[j] = (uint8_t)a; hm[j + 1] = (uint8_t)(a >> 8);
+        qs[j] = (uint8_t)b; qs[j + 1] = (uint8_t)(b >> 8);
+    }
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int t = 8 * n + 2 * q + h;
+        const uint8_t sb_lo = __ldg(p + 96 + (t & 7));
+        const uint8_t sb_hi = __ldg(p + 104 + (t & 3));
+        const int lo4 = (t < 8) ? (sb_lo & 15) : (sb_lo >> 4);
+        const int hi2 = (sb_hi >> (2 * (t >> 2))) & 3;
+        const int sc  = (lo4 | (hi2 << 4)) - 32;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int lo = (qs[j] >> (2 * q)) & 3;
+            const int v  = ((hm[j] >> (4 * n + q)) & 1) ? lo : (lo - 4);
+            dst[32 * q + 16 * h + j] = (_Float16)(float)(sc * v);
+        }
+    }
+    if (h == 0) s.d[r] = ld_f16_f32(p + 108);
+}
+
+// Token slots [0, 64): activation image rows s.src[c] (int8 K values, then float d per 32), K columns [k0, k0 + 128).
+__device__ __forceinline__ void nc_wm_load_act(NcWmSmem& s, const uint8_t* __restrict__ img, size_t cs, int K, int k0) {
+    const int c = threadIdx.x >> 2, b = threadIdx.x & 3;
+    _Float16* dst = &s.x[c][32 * b];
+    const int src = s.src[c];
+    if (src < 0) {
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) dst[j] = (_Float16)0.0f;
+        s.da[c][b] = 0.0f;
+        return;
+    }
+    const uint8_t* xr = img + (size_t)src * cs;
+    const uint4* q4 = reinterpret_cast<const uint4*>(xr + k0 + 32 * b);
+    const uint4 u0 = __ldg(q4), u1 = __ldg(q4 + 1);
+    const uint32_t wds[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) dst[4 * i + k] = (_Float16)(float)(int8_t)(wds[i] >> (8 * k));
+    }
+    s.da[c][b] = __ldg(reinterpret_cast<const float*>(xr + K) + (k0 >> 5) + b);
+}
+
+// One K step: wave w owns rows [16w, 16w + 16); tiles tt < ntt of 16 token slots. acc += d_row * sum_b da * (W.x)_b.
+__device__ __forceinline__ void nc_wm_mma_step(const NcWmSmem& s, int ntt, nc_wm_f8 (&acc)[4]) {
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, l16 = lane & 15;
+    nc_wm_f8 tmp[4];
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) tmp[tt] = nc_wm_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    #pragma unroll
+    for (int b = 0; b < NC_WM_K / 32; ++b) {
+        const nc_wm_h16 a0 = *reinterpret_cast<const nc_wm_h16*>(&s.w[16 * w + l16][32 * b]);
+        const nc_wm_h16 a1 = *reinterpret_cast<const nc_wm_h16*>(&s.w[16 * w + l16][32 * b + 16]);
+        #pragma unroll
+        for (int tt = 0; tt < 4; ++tt) {
+            if (tt < ntt) {
+                const nc_wm_h16 b0 = *reinterpret_cast<const nc_wm_h16*>(&s.x[16 * tt + l16][32 * b]);
+                const nc_wm_h16 b1 = *reinterpret_cast<const nc_wm_h16*>(&s.x[16 * tt + l16][32 * b + 16]);
+                nc_wm_f8 c = nc_wm_f8{0, 0, 0, 0, 0, 0, 0, 0};
+                c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0, b0, c);
+                c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1, b1, c);
+                const float da = s.da[16 * tt + l16][b];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) tmp[tt][i] = fmaf(c[i], da, tmp[tt][i]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float dr = s.d[16 * w + 2 * i + (lane >> 4)];
+        #pragma unroll
+        for (int tt = 0; tt < 4; ++tt) acc[tt][i] = fmaf(tmp[tt][i], dr, acc[tt][i]);
+    }
+}
+#endif  // NC_WM_DEVICE
+
+// W1: inter image rows (task) = Q8 blocks of bf16(clamped_relu2(W1 . x)), I rows per task.
+__global__ void __launch_bounds__(256)
+k_wmma_q3k_moe_w1(const uint8_t* __restrict__ lat_img, size_t l_cs,
+                  const GpuExpertGroup* __restrict__ groups, const int32_t* __restrict__ tok_ids,
+                  uint8_t* __restrict__ inter_img, size_t i_cs, size_t i_dsz,
+                  int L, int I, float clamp_scale) {
+#if defined(NC_WM_DEVICE)
+    __shared__ NcWmSmem s;
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = min(grp.count, NC_WM_TOK);
+    const int row0 = blockIdx.x * NC_WM_ROWS;
+    if (threadIdx.x < NC_WM_TOK) s.src[threadIdx.x] = (threadIdx.x < cnt) ? tok_ids[grp.tok_offset + threadIdx.x] : -1;
+    const int ntt = (cnt + 15) >> 4;
+    const size_t rb = (size_t)(L >> 8) * 110u;
+    nc_wm_f8 acc[4];
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) acc[tt] = nc_wm_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k0 = 0; k0 < L; k0 += NC_WM_K) {
+        __syncthreads();
+        nc_wm_load_q3k(s, grp.w1_packed, rb, row0, I, k0);
+        nc_wm_load_act(s, lat_img, l_cs, L, k0);
+        __syncthreads();
+        nc_wm_mma_step(s, ntt, acc);
+    }
+    __syncthreads();
+    float (*out)[NC_WM_ROWS + 1] = reinterpret_cast<float (*)[NC_WM_ROWS + 1]>(&s.w[0][0]);
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) {
+        if (tt < ntt) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float y = kq_bf16_to_f32(kq_f32_to_bf16(kq_clamped_relu2(acc[tt][i], clamp_scale)));
+                out[16 * tt + (lane & 15)][16 * w + 2 * i + (lane >> 4)] = y;
+            }
+        }
+    }
+    __syncthreads();
+    const int c = threadIdx.x >> 2, b = threadIdx.x & 3;
+    if (c < cnt && row0 + 32 * b < I) {
+        const float* y = &out[c][32 * b];
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(y[j]));
+        const bool live = (amax >= 1e-30f);
+        const float d  = live ? (amax * (1.0f / 127.0f)) : 0.0f;
+        const float id = live ? (127.0f / amax) : 0.0f;
+        uint8_t* dst = inter_img + (size_t)(grp.tok_offset + c) * i_cs;
+        const int blk = (row0 >> 5) + b;
+        int sq = 0;
+        uint32_t packed[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            uint32_t wv = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int q = max(-127, min(127, __float2int_rn(y[4 * i + k] * id)));
+                sq += q;
+                wv |= (uint32_t)(uint8_t)(int8_t)q << (8 * k);
+            }
+            packed[i] = wv;
+        }
+        uint4* d4 = reinterpret_cast<uint4*>(dst + 32 * blk);
+        d4[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+        d4[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+        reinterpret_cast<float*>(dst + I)[blk] = d;
+        reinterpret_cast<float*>(dst + I + i_dsz)[blk] = d * (float)sq;
+    }
+#endif
+}
+
+// W2: latent_accum[tok] += weight * (W2 . inter), L rows.
+__global__ void __launch_bounds__(256)
+k_wmma_q3k_moe_w2(const uint8_t* __restrict__ inter_img, size_t i_cs,
+                  const GpuExpertGroup* __restrict__ groups, const int32_t* __restrict__ tok_ids,
+                  const float* __restrict__ weights, float* __restrict__ latent_accum, int L, int I) {
+#if defined(NC_WM_DEVICE)
+    __shared__ NcWmSmem s;
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = min(grp.count, NC_WM_TOK);
+    const int row0 = blockIdx.x * NC_WM_ROWS;
+    if (threadIdx.x < NC_WM_TOK) s.src[threadIdx.x] = (threadIdx.x < cnt) ? (grp.tok_offset + (int)threadIdx.x) : -1;
+    const int ntt = (cnt + 15) >> 4;
+    const size_t rb = (size_t)(I >> 8) * 110u;
+    nc_wm_f8 acc[4];
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) acc[tt] = nc_wm_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k0 = 0; k0 < I; k0 += NC_WM_K) {
+        __syncthreads();
+        nc_wm_load_q3k(s, grp.w2_packed, rb, row0, L, k0);
+        nc_wm_load_act(s, inter_img, i_cs, I, k0);
+        __syncthreads();
+        nc_wm_mma_step(s, ntt, acc);
+    }
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) {
+        const int c = 16 * tt + (lane & 15);
+        if (tt < ntt && c < cnt) {
+            const int task = grp.tok_offset + c;
+            const float wt = weights[task];
+            float* dst = latent_accum + (int64_t)tok_ids[task] * L;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = row0 + 16 * w + 2 * i + (lane >> 4);
+                if (row < L) atomicAdd(dst + row, wt * acc[tt][i]);
+            }
+        }
+    }
+#endif
+}
+#endif  // STRATA_USE_HIP
+
+
+// MXFP4 experts on the bf16 matrix cores: W = e2m1 x 2^e is exact in bf16, the activations are the bf16 latent (W1)
+// and the bf16 intermediate (W2), products are exact in f32: the fma kernels' arithmetic, summed in another order.
+#if defined(STRATA_USE_HIP)
+#if defined(NC_WM_DEVICE)
+typedef short nc_wm_s16 __attribute__((ext_vector_type(16)));
+
+__device__ __forceinline__ uint16_t nc_wm_f32_bf16_bits(float x) {
+    const uint32_t i = __float_as_uint(x);
+    return ((i & 0x7FFFFFFFu) > 0x7F800000u) ? (uint16_t)((i >> 16) | 64u)
+                                             : (uint16_t)((i + ((i >> 16) & 1u) + 0x7FFFu) >> 16);
+}
+
+// Rows [row0, row0 + 128) of an OCP MXFP4 matrix (packed K/2 bytes per row, one e8m0 per 32), K [k0, k0 + 128).
+__device__ __forceinline__ void nc_wm_load_mxfp4(NcWmSmem& s, const uint8_t* __restrict__ P, const uint8_t* __restrict__ S,
+                                                 int K, int row0, int n_rows, int k0) {
+    const int r = threadIdx.x >> 1, h = threadIdx.x & 1;
+    uint16_t* dst = reinterpret_cast<uint16_t*>(&s.w[r][64 * h]);
+    if (row0 + r >= n_rows) {
+        #pragma unroll
+        for (int j = 0; j < 64; ++j) dst[j] = 0;
+        return;
+    }
+    const int nb = K >> 5;
+    #pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int blk = (k0 >> 5) + 2 * h + q;
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(P + (size_t)(row0 + r) * (size_t)(K >> 1)) + blk);
+        const uint8_t e = __ldg(S + (size_t)(row0 + r) * (size_t)nb + blk);
+        const float sc_half = (e == 0) ? 0.0f : 0.5f * __uint_as_float((uint32_t)e << 23);
+        const uint32_t wd[4] = {wv.x, wv.y, wv.z, wv.w};
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t nib = wd[u] >> (4 * i);
+                const uint32_t mag = (0xC8643210u >> ((nib & 7u) << 2)) & 0xFu;
+                const float v = __uint_as_float(__float_as_uint(__uint2float_rn(mag)) | ((nib & 8u) << 28)) * sc_half;
+                dst[32 * q + 8 * u + i] = nc_wm_f32_bf16_bits(v);
+            }
+        }
+    }
+}
+
+// Token slots: bf16 rows s.src[c] of `x` (row stride K), K [k0, k0 + 128), copied as they are.
+__device__ __forceinline__ void nc_wm_load_bf16(NcWmSmem& s, const __nv_bfloat16* __restrict__ x, int K, int k0) {
+    const int c = threadIdx.x >> 2, b = threadIdx.x & 3;
+    uint4* dst = reinterpret_cast<uint4*>(&s.x[c][32 * b]);
+    const int src = s.src[c];
+    if (src < 0) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) dst[j] = make_uint4(0, 0, 0, 0);
+        return;
+    }
+    const uint4* p = reinterpret_cast<const uint4*>(x + (size_t)src * (size_t)K + k0 + 32 * b);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) dst[j] = __ldg(p + j);
+}
+
+__device__ __forceinline__ void nc_wm_mma_step_bf16(const NcWmSmem& s, int ntt, nc_wm_f8 (&acc)[4]) {
+    const int w = threadIdx.x >> 5, l16 = threadIdx.x & 15;
+    #pragma unroll
+    for (int kk = 0; kk < NC_WM_K / 16; ++kk) {
+        const nc_wm_s16 a = *reinterpret_cast<const nc_wm_s16*>(&s.w[16 * w + l16][16 * kk]);
+        #pragma unroll
+        for (int tt = 0; tt < 4; ++tt) {
+            if (tt < ntt) {
+                const nc_wm_s16 b = *reinterpret_cast<const nc_wm_s16*>(&s.x[16 * tt + l16][16 * kk]);
+                acc[tt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[tt]);
+            }
+        }
+    }
+}
+#endif  // NC_WM_DEVICE
+
+__global__ void __launch_bounds__(256)
+k_wmma_mxfp4_moe_w1(const __nv_bfloat16* __restrict__ latent_in, const GpuExpertGroup* __restrict__ groups,
+                    const int32_t* __restrict__ tok_ids, __nv_bfloat16* __restrict__ inter_out,
+                    int L, int I, float clamp_scale, float inv_clamp) {
+#if defined(NC_WM_DEVICE)
+    __shared__ NcWmSmem s;
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = min(grp.count, NC_WM_TOK);
+    const int row0 = blockIdx.x * NC_WM_ROWS;
+    if (threadIdx.x < NC_WM_TOK) s.src[threadIdx.x] = (threadIdx.x < cnt) ? tok_ids[grp.tok_offset + threadIdx.x] : -1;
+    const int ntt = (cnt + 15) >> 4;
+    nc_wm_f8 acc[4];
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) acc[tt] = nc_wm_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k0 = 0; k0 < L; k0 += NC_WM_K) {
+        __syncthreads();
+        nc_wm_load_mxfp4(s, grp.w1_packed, grp.w1_scale, L, row0, I, k0);
+        nc_wm_load_bf16(s, latent_in, L, k0);
+        __syncthreads();
+        nc_wm_mma_step_bf16(s, ntt, acc);
+    }
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) {
+        const int c = 16 * tt + (lane & 15);
+        if (tt < ntt && c < cnt) {
+            uint16_t* dst = reinterpret_cast<uint16_t*>(inter_out + (int64_t)(grp.tok_offset + c) * I);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = row0 + 16 * w + 2 * i + (lane >> 4);
+                const float x = acc[tt][i];
+                float y = 0.0f;
+                if (x > 0.0f) {
+                    float cc = clamp_scale * tanhf(x * inv_clamp);
+                    cc = __uint_as_float((uint32_t)nc_wm_f32_bf16_bits(cc) << 16);
+                    y = (cc > 0.0f) ? cc * cc : 0.0f;
+                }
+                if (row < I) dst[row] = nc_wm_f32_bf16_bits(y);
+            }
+        }
+    }
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+k_wmma_mxfp4_moe_w2(const __nv_bfloat16* __restrict__ inter_in, const GpuExpertGroup* __restrict__ groups,
+                    const int32_t* __restrict__ tok_ids, const float* __restrict__ weights,
+                    float* __restrict__ latent_accum, int L, int I) {
+#if defined(NC_WM_DEVICE)
+    __shared__ NcWmSmem s;
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int cnt = min(grp.count, NC_WM_TOK);
+    const int row0 = blockIdx.x * NC_WM_ROWS;
+    if (threadIdx.x < NC_WM_TOK) s.src[threadIdx.x] = (threadIdx.x < cnt) ? (grp.tok_offset + (int)threadIdx.x) : -1;
+    const int ntt = (cnt + 15) >> 4;
+    nc_wm_f8 acc[4];
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) acc[tt] = nc_wm_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int k0 = 0; k0 < I; k0 += NC_WM_K) {
+        __syncthreads();
+        nc_wm_load_mxfp4(s, grp.w2_packed, grp.w2_scale, I, row0, L, k0);
+        nc_wm_load_bf16(s, inter_in, I, k0);
+        __syncthreads();
+        nc_wm_mma_step_bf16(s, ntt, acc);
+    }
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int tt = 0; tt < 4; ++tt) {
+        const int c = 16 * tt + (lane & 15);
+        if (tt < ntt && c < cnt) {
+            const int task = grp.tok_offset + c;
+            const float wt = weights[task];
+            float* dst = latent_accum + (int64_t)tok_ids[task] * L;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = row0 + 16 * w + 2 * i + (lane >> 4);
+                if (row < L) atomicAdd(dst + row, acc[tt][i] * wt);
+            }
+        }
+    }
+#endif
+}
+#endif  // STRATA_USE_HIP
+
 }  // namespace
 
 // ============================================================================
@@ -2283,6 +2685,57 @@ void nc_kquant_experts_gpu_batched(
     }
 }
 
+bool nc_kquant_grouped_wide(NcQuantType w1_qt, NcQuantType w2_qt, int latent_dim, int inter_dim) {
+#if defined(STRATA_USE_HIP)
+    static const bool env_off = [] { const char* v = std::getenv("NC_WMMA_MOE"); return v && v[0] == '0'; }();
+    static int is_gfx11[64];                 // per device: 0 unknown, 1 yes, 2 no
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (is_gfx11[dev] == 0) {
+        hipDeviceProp_t prop{};
+        is_gfx11[dev] = (hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx11", 5) == 0) ? 1 : 2;
+    }
+    return !env_off && is_gfx11[dev] == 1 && w1_qt == NcQuantType::Q3_K && w2_qt == NcQuantType::Q3_K &&
+           latent_dim % NC_WM_K == 0 && latent_dim % 256 == 0 && inter_dim % NC_WM_ROWS == 0 && inter_dim % 256 == 0;
+#else
+    (void)w1_qt; (void)w2_qt; (void)latent_dim; (void)inter_dim;
+    return false;
+#endif
+}
+
+bool nc_mxfp4_grouped_wide_launch(const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups,
+                                  const int32_t* d_group_tok_ids, const float* d_group_weights,
+                                  __nv_bfloat16* inter_scratch, float* latent_accum, int latent_dim, int inter_dim,
+                                  float clamp_scale, cudaStream_t stream) {
+#if defined(STRATA_USE_HIP)
+    if (!nc_kquant_grouped_wide(NcQuantType::Q3_K, NcQuantType::Q3_K, latent_dim, inter_dim)) return false;
+    static const bool env_off = [] { const char* v = std::getenv("NC_WMMA_MXFP4"); return v && v[0] == '0'; }();
+    if (env_off) return false;
+    if (n_groups <= 0) return true;
+    dim3 g1((unsigned)(inter_dim / NC_WM_ROWS), (unsigned)n_groups);
+    k_wmma_mxfp4_moe_w1<<<g1, 256, 0, stream>>>(latent_in, d_groups, d_group_tok_ids, inter_scratch,
+                                                latent_dim, inter_dim, clamp_scale, 1.0f / clamp_scale);
+    dim3 g2((unsigned)((latent_dim + NC_WM_ROWS - 1) / NC_WM_ROWS), (unsigned)n_groups);
+    k_wmma_mxfp4_moe_w2<<<g2, 256, 0, stream>>>(inter_scratch, d_groups, d_group_tok_ids, d_group_weights,
+                                                latent_accum, latent_dim, inter_dim);
+    return true;
+#else
+    (void)latent_in; (void)d_groups; (void)n_groups; (void)d_group_tok_ids; (void)d_group_weights;
+    (void)inter_scratch; (void)latent_accum; (void)latent_dim; (void)inter_dim; (void)clamp_scale; (void)stream;
+    return false;
+#endif
+}
+
+bool nc_mxfp4_grouped_wide(int latent_dim, int inter_dim) {
+#if defined(STRATA_USE_HIP)
+    static const bool env_off = [] { const char* v = std::getenv("NC_WMMA_MXFP4"); return v && v[0] == '0'; }();
+    return !env_off && nc_kquant_grouped_wide(NcQuantType::Q3_K, NcQuantType::Q3_K, latent_dim, inter_dim);
+#else
+    (void)latent_dim; (void)inter_dim;
+    return false;
+#endif
+}
+
 void nc_kquant_experts_gpu_grouped(
     NcQuantType w1_qt, NcQuantType w2_qt,
     const __nv_bfloat16* latent_in, int n_tokens,
@@ -2295,7 +2748,7 @@ void nc_kquant_experts_gpu_grouped(
     uint8_t* inter_act_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream) {
+    cudaStream_t stream, bool wide) {
     if (n_groups <= 0 || total_tasks <= 0) return;
 
     if (latent_in != nullptr) {
@@ -2303,6 +2756,21 @@ void nc_kquant_experts_gpu_grouped(
     }
     const size_t l_dsz = nc_act_img_dsz(latent_dim);
     const size_t l_cs  = nc_act_img_col_bytes(latent_dim);
+#if defined(STRATA_USE_HIP)
+    if (wide && nc_kquant_grouped_wide(w1_qt, w2_qt, latent_dim, inter_dim)) {
+        const size_t i_dsz_w = nc_act_img_dsz(inter_dim);
+        const size_t i_cs_w  = nc_act_img_col_bytes(inter_dim);
+        dim3 g1((unsigned)(inter_dim / NC_WM_ROWS), (unsigned)n_groups);
+        k_wmma_q3k_moe_w1<<<g1, 256, 0, stream>>>(latent_act_scratch, l_cs, d_groups, d_group_tok_ids,
+                                                  inter_act_scratch, i_cs_w, i_dsz_w, latent_dim, inter_dim, clamp_scale);
+        dim3 g2((unsigned)((latent_dim + NC_WM_ROWS - 1) / NC_WM_ROWS), (unsigned)n_groups);
+        k_wmma_q3k_moe_w2<<<g2, 256, 0, stream>>>(inter_act_scratch, i_cs_w, d_groups, d_group_tok_ids, d_group_weights,
+                                                  latent_accum, latent_dim, inter_dim);
+        return;
+    }
+#else
+    (void)wide;
+#endif
     // Direct smem gather in w1_grouped skips k_gather_act_img whenever 8 rows fit in 8 KiB smem (100% of Nano L=768!)
     const bool direct_gather = ((size_t)8 * l_cs <= 8192u) && ((l_cs & 15u) == 0u);
     const uint8_t* w1_lat_img = direct_gather ? latent_act_scratch : grouped_latent_scratch;

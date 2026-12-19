@@ -659,6 +659,163 @@ static void fill_valid_kquant(NcQuantType qt, uint8_t* dst, int rows, int K, std
     }
 }
 
+// The matrix-core grouped Q3_K experts (gfx11, `wide`) against the dp4a grouped kernel on the Nano shape (L 768,
+// I 4096): 3 experts, groups of 64, 36, 13, 64 and 11 rows, so full and partial token tiles. Same Q8 images in,
+// so the two differ only by float summation order (and the rare Q8 rounding flip that order causes).
+static bool test_kquant_grouped_wide_parity() {
+    if (!nc_kquant_grouped_wide(NcQuantType::Q3_K, NcQuantType::Q3_K, 768, 4096)) {
+        std::printf("[SKIP] matrix-core grouped Q3_K experts: not available on this device\n");
+        return true;
+    }
+    std::mt19937 rng(9091);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const int L = 768, I = 4096, T = 150, E = 3;
+    const NcQuantType qt = NcQuantType::Q3_K;
+    const size_t w1b = nc_qtype_row_bytes(qt, L) * I, w2b = nc_qtype_row_bytes(qt, I) * L;
+    std::vector<std::vector<uint8_t>> hw1(E), hw2(E);
+    std::vector<uint8_t*> dw1(E), dw2(E);
+    for (int e = 0; e < E; ++e) {
+        hw1[e].resize(w1b); hw2[e].resize(w2b);
+        fill_valid_kquant(qt, hw1[e].data(), I, L, rng);
+        fill_valid_kquant(qt, hw2[e].data(), L, I, rng);
+        cudaMalloc(&dw1[e], w1b); cudaMalloc(&dw2[e], w2b);
+        cudaMemcpy(dw1[e], hw1[e].data(), w1b, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw2[e], hw2[e].data(), w2b, cudaMemcpyHostToDevice);
+    }
+    std::vector<uint16_t> h_lat((size_t)T * L);
+    for (auto& v : h_lat) { float f = 3.0f * dist(rng); uint32_t u; std::memcpy(&u, &f, 4); v = (uint16_t)(u >> 16); }
+    // tasks: e0 tokens 0..99 (64 + 36), e1 tokens 5..17 (13), e2 even tokens 0..148 (64 + 11)
+    std::vector<int32_t> tok; std::vector<float> wt; std::vector<GpuExpertGroup> grp;
+    auto add = [&](int e, std::vector<int> ts) {
+        for (size_t i = 0; i < ts.size(); i += 64) {
+            const int c = (int)std::min<size_t>(64, ts.size() - i);
+            grp.push_back(GpuExpertGroup{dw1[e], nullptr, dw2[e], nullptr, (int32_t)tok.size(), c});
+            for (int j = 0; j < c; ++j) { tok.push_back(ts[i + j]); wt.push_back(0.2f + 0.6f * (0.5f + 0.5f * dist(rng))); }
+        }
+    };
+    std::vector<int> t0, t1, t2;
+    for (int t = 0; t < 100; ++t) t0.push_back(t);
+    for (int t = 5; t < 18; ++t) t1.push_back(t);
+    for (int t = 0; t < T; t += 2) t2.push_back(t);
+    add(0, t0); add(1, t1); add(2, t2);
+    const int n_tasks = (int)tok.size(), n_groups = (int)grp.size();
+    __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+    uint8_t *d_lat_q8 = nullptr, *d_glat_q8 = nullptr, *d_inter_q8 = nullptr;
+    float *d_acc = nullptr, *d_wt = nullptr;
+    int32_t* d_tok = nullptr;
+    GpuExpertGroup* d_grp = nullptr;
+    cudaMalloc(&d_lat, (size_t)T * L * 2);
+    cudaMemcpy(d_lat, h_lat.data(), (size_t)T * L * 2, cudaMemcpyHostToDevice);
+    cudaMalloc(&d_inter, (size_t)n_tasks * I * 2);
+    cudaMalloc(&d_lat_q8, (size_t)T * nc_act_img_col_bytes(L));
+    cudaMalloc(&d_glat_q8, (size_t)n_tasks * nc_act_img_col_bytes(L));
+    cudaMalloc(&d_inter_q8, (size_t)n_tasks * nc_act_img_col_bytes(I));
+    cudaMalloc(&d_acc, (size_t)T * L * 4);
+    cudaMalloc(&d_tok, (size_t)n_tasks * 4); cudaMalloc(&d_wt, (size_t)n_tasks * 4);
+    cudaMalloc(&d_grp, (size_t)n_groups * sizeof(GpuExpertGroup));
+    cudaMemcpy(d_tok, tok.data(), (size_t)n_tasks * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wt, wt.data(), (size_t)n_tasks * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_grp, grp.data(), (size_t)n_groups * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    std::vector<float> out[2];
+    for (int wide = 0; wide < 2; ++wide) {
+        cudaMemset(d_acc, 0, (size_t)T * L * 4);
+        nc_kquant_experts_gpu_grouped(qt, qt, d_lat, T, d_grp, n_groups, n_tasks, d_tok, d_wt, d_inter, d_lat_q8,
+                                      d_glat_q8, d_inter_q8, d_acc, L, I, 16.0f, nullptr, wide == 1);
+        cudaDeviceSynchronize();
+        out[wide].resize((size_t)T * L);
+        cudaMemcpy(out[wide].data(), d_acc, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
+    }
+    double num = 0, den = 0, dot = 0, nb = 0;
+    for (size_t i = 0; i < out[0].size(); ++i) {
+        const double a = out[0][i], b = out[1][i];
+        num += (a - b) * (a - b); den += a * a; dot += a * b; nb += b * b;
+    }
+    const double rel = std::sqrt(num / (den + 1e-30)), cosv = dot / (std::sqrt(den * nb) + 1e-30);
+    const bool ok = std::isfinite(rel) && rel < 1e-3 && cosv > 0.999999 && den > 0;
+    std::printf("[%s] matrix-core grouped Q3_K experts == dp4a grouped (L 768, I 4096, %d groups, %d rows): "
+                "rel L2 %.3e, cos %.9f\n", ok ? "PASS" : "FAIL", n_groups, n_tasks, rel, cosv);
+    for (int e = 0; e < E; ++e) { cudaFree(dw1[e]); cudaFree(dw2[e]); }
+    cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_lat_q8); cudaFree(d_glat_q8); cudaFree(d_inter_q8);
+    cudaFree(d_acc); cudaFree(d_tok); cudaFree(d_wt); cudaFree(d_grp);
+    return ok;
+}
+
+// The bf16 matrix-core grouped MXFP4 experts against the fma grouped kernel (groups of up to 8 rows), Nano shape.
+static bool test_mxfp4_grouped_wide_parity() {
+    if (!nc_mxfp4_grouped_wide(768, 4096)) {
+        std::printf("[SKIP] matrix-core grouped MXFP4 experts: not available on this device\n");
+        return true;
+    }
+    std::mt19937 rng(9092);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> byte(0, 255), ex(118, 128);
+    const int L = 768, I = 4096, T = 150, E = 3;
+    std::vector<uint8_t*> dp1(E), ds1(E), dp2(E), ds2(E);
+    for (int e = 0; e < E; ++e) {
+        std::vector<uint8_t> p1((size_t)I * L / 2), s1((size_t)I * L / 32), p2((size_t)L * I / 2), s2((size_t)L * I / 32);
+        for (auto& v : p1) v = (uint8_t)byte(rng);
+        for (auto& v : p2) v = (uint8_t)byte(rng);
+        for (auto& v : s1) v = (uint8_t)ex(rng);
+        for (auto& v : s2) v = (uint8_t)ex(rng);
+        cudaMalloc(&dp1[e], p1.size()); cudaMalloc(&ds1[e], s1.size()); cudaMalloc(&dp2[e], p2.size()); cudaMalloc(&ds2[e], s2.size());
+        cudaMemcpy(dp1[e], p1.data(), p1.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(ds1[e], s1.data(), s1.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dp2[e], p2.data(), p2.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(ds2[e], s2.data(), s2.size(), cudaMemcpyHostToDevice);
+    }
+    std::vector<uint16_t> h_lat((size_t)T * L);
+    for (auto& v : h_lat) { float f = 2.0f * dist(rng); uint32_t u; std::memcpy(&u, &f, 4); v = (uint16_t)(u >> 16); }
+    std::vector<int> ts[3];
+    for (int t = 0; t < 100; ++t) ts[0].push_back(t);
+    for (int t = 5; t < 18; ++t) ts[1].push_back(t);
+    for (int t = 0; t < T; t += 2) ts[2].push_back(t);
+    std::vector<float> out[2];
+    for (int wide = 0; wide < 2; ++wide) {
+        const int gmax = wide ? 64 : 8;
+        std::vector<int32_t> tok; std::vector<float> wt; std::vector<GpuExpertGroup> grp;
+        std::mt19937 wr(5);
+        for (int e = 0; e < E; ++e) {
+            for (size_t i = 0; i < ts[e].size(); i += gmax) {
+                const int c = (int)std::min<size_t>(gmax, ts[e].size() - i);
+                grp.push_back(GpuExpertGroup{dp1[e], ds1[e], dp2[e], ds2[e], (int32_t)tok.size(), c});
+                for (int j = 0; j < c; ++j) { tok.push_back(ts[e][i + j]); wt.push_back(0.3f + 0.05f * (float)(ts[e][i + j] % 7)); }
+            }
+        }
+        const int n_tasks = (int)tok.size(), n_groups = (int)grp.size();
+        __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+        float *d_acc = nullptr, *d_wt = nullptr;
+        int32_t* d_tok = nullptr;
+        GpuExpertGroup* d_grp = nullptr;
+        cudaMalloc(&d_lat, (size_t)T * L * 2);
+        cudaMemcpy(d_lat, h_lat.data(), (size_t)T * L * 2, cudaMemcpyHostToDevice);
+        cudaMalloc(&d_inter, (size_t)n_tasks * I * 2);
+        cudaMalloc(&d_acc, (size_t)T * L * 4);
+        cudaMalloc(&d_tok, (size_t)n_tasks * 4); cudaMalloc(&d_wt, (size_t)n_tasks * 4);
+        cudaMalloc(&d_grp, (size_t)n_groups * sizeof(GpuExpertGroup));
+        cudaMemcpy(d_tok, tok.data(), (size_t)n_tasks * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_wt, wt.data(), (size_t)n_tasks * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_grp, grp.data(), (size_t)n_groups * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+        cudaMemset(d_acc, 0, (size_t)T * L * 4);
+        nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, n_groups, d_tok, d_wt, d_inter, d_acc, L, I, 16.0f, nullptr,
+                                     false, wide == 1);
+        cudaDeviceSynchronize();
+        out[wide].resize((size_t)T * L);
+        cudaMemcpy(out[wide].data(), d_acc, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
+        cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc); cudaFree(d_tok); cudaFree(d_wt); cudaFree(d_grp);
+    }
+    double num = 0, den = 0, dot = 0, nb = 0;
+    for (size_t i = 0; i < out[0].size(); ++i) {
+        const double a = out[0][i], b = out[1][i];
+        num += (a - b) * (a - b); den += a * a; dot += a * b; nb += b * b;
+    }
+    const double rel = std::sqrt(num / (den + 1e-30)), cosv = dot / (std::sqrt(den * nb) + 1e-30);
+    const bool ok = std::isfinite(rel) && rel < 1e-3 && cosv > 0.999999 && den > 0;
+    std::printf("[%s] matrix-core grouped MXFP4 experts == fma grouped (L 768, I 4096): rel L2 %.3e, cos %.9f\n",
+                ok ? "PASS" : "FAIL", rel, cosv);
+    for (int e = 0; e < E; ++e) { cudaFree(dp1[e]); cudaFree(ds1[e]); cudaFree(dp2[e]); cudaFree(ds2[e]); }
+    return ok;
+}
+
 static bool test_kquant_cuda_and_cpu_parity() {
     std::mt19937 rng(202607);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -2739,6 +2896,8 @@ int main() {
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_sampling_dist_prefix_sort();
+    ok &= test_kquant_grouped_wide_parity();
+    ok &= test_mxfp4_grouped_wide_parity();
     ok &= test_tekken_consecutive_turns();
     ok &= test_http_json_escape_utf8();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");

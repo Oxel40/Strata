@@ -124,6 +124,10 @@ void print_usage() {
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
+        "  --stream-experts N     Prefill chunks of N+ tokens stream non-resident experts to the GPU (default: 512, 0 = off)\n"
+        "  --stream-ring MB       VRAM for the expert stream ring (default: 256)\n"
+        "  --stream-cpu-us X      CPU cost per (token, expert) row for the CPU/stream split (default: 40)\n"
+        "  --stream-gbps X        Host-to-GPU bandwidth for the CPU/stream split (default: 25)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
@@ -649,6 +653,10 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
+        else if (a == "--stream-experts") opts.stream_min_chunk = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--stream-ring") opts.stream_ring_mb = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--stream-cpu-us") opts.stream_cpu_us = std::atof(nx().c_str());
+        else if (a == "--stream-gbps") opts.stream_gbps = std::atof(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
