@@ -15,6 +15,13 @@
         groups have the same size (512 x 4096 x 768), so the budget is the mean bits per weight. MXFP4 pairs only with
         MXFP4 (the engine's rule). --args writes the llama-quantize --tensor-type lines (first matching pattern wins).
 
+    python tools/nc_qsens.py gain --sens sens.json --ref REF.tsv --base BASE.tsv --group 3,4,5,7=G1.tsv ...
+                                  --up q3_k --down q2_k --out gain.json
+        Calibrates `err` against the output. Each G.tsv is an nc_quality.py score of a GGUF in which only that group
+        of blocks has the (--up, --down) pair and every other expert is MXFP4; BASE.tsv is the same with every expert
+        MXFP4. gain = (KL(G) - KL(BASE)) / sum of the group's `err` for that pair, for each of its blocks.
+        `alloc --gain gain.json` then minimises the predicted KL (sum of gain x err) and prints it.
+
 Additive error over groups is an assumption; the end-to-end check is tools/nc_quality.py.
 """
 from __future__ import annotations
@@ -205,14 +212,18 @@ def cmd_alloc(a) -> int:
         return [t for t in sorted(bpw) if t in allowed and f"{b}.{gr}.{t}" in s["groups"]]
 
     unit = {t: round(bpw[t] * 256 / 8) for t in bpw}          # bytes per 256 weights
+    gain = {int(k): v for k, v in json.loads(pathlib.Path(a.gain).read_text())["gain"].items()} if a.gain else {}
+    if gain and set(gain) != set(blocks):
+        raise SystemExit(f"--gain covers blocks {sorted(gain)}, sens has {blocks}")
     opts = {}
     for b in blocks:
         ups, downs = measured(b, "up"), measured(b, "down")
         pairs = [(u, d) for u in ups for d in downs if (u == "mxfp4") == (d == "mxfp4")]
         if not pairs:
             raise SystemExit(f"block {b}: no usable (up, down) pair measured")
-        opts[b] = [(u, d, s["groups"][f"{b}.up.{u}"]["err"] + s["groups"][f"{b}.down.{d}"]["err"], unit[u] + unit[d])
-                   for u, d in pairs]
+        g = gain.get(b, 1.0)
+        opts[b] = [(u, d, g * (s["groups"][f"{b}.up.{u}"]["err"] + s["groups"][f"{b}.down.{d}"]["err"]),
+                    unit[u] + unit[d]) for u, d in pairs]
     cap = int(a.bpw * 256 / 8 * 2 * len(blocks) + 1e-9)
     INF = float("inf")
     best = [0.0] + [INF] * cap
@@ -241,11 +252,12 @@ def cmd_alloc(a) -> int:
            "types": {f"{b}.up": pick[b][0] for b in blocks} | {f"{b}.down": pick[b][1] for b in blocks}}
     for b in blocks:
         print(f"block {b:2d}: up {pick[b][0]:8s} down {pick[b][1]}")
-    print(f"mean {mean_bpw:.4f} bpw (budget {a.bpw}), sum err {best[end]:.4e}")
+    what = "predicted KL over MXFP4 experts" if gain else "sum err"
+    print(f"mean {mean_bpw:.4f} bpw (budget {a.bpw}), {what} {best[end]:.4e}")
     for u, d in sorted({(u, d) for b in blocks for u, d, _, _ in opts[b]}):   # one pair everywhere, for comparison
         if all(any((x, y) == (u, d) for x, y, _, _ in opts[b]) for b in blocks):
             e = sum(next(v for x, y, v, _ in opts[b] if (x, y) == (u, d)) for b in blocks)
-            print(f"  everywhere {u}/{d}: {(bpw[u] + bpw[d]) / 2:.4f} bpw, sum err {e:.4e}")
+            print(f"  everywhere {u}/{d}: {(bpw[u] + bpw[d]) / 2:.4f} bpw, {what} {e:.4e}")
     pathlib.Path(a.out).write_text(json.dumps(out, indent=1))
     if a.args:
         lines = []
@@ -254,6 +266,37 @@ def cmd_alloc(a) -> int:
             lines.append(f"--tensor-type 'blk\\.{b}\\.ffn_down_exps={pick[b][1]}'")
         pathlib.Path(a.args).write_text("# nc_qsens.py alloc: expert types per block (put before DENSE_ARGS)\n"
                                         "NC_EXPERT_ARGS=(\n  " + "\n  ".join(lines) + "\n)\n")
+    return 0
+
+
+def cmd_gain(a) -> int:
+    import quant_quality as QQ
+    s = json.loads(pathlib.Path(a.sens).read_text())["groups"]
+    ref = QQ.read_run(a.ref)
+    kl0 = QQ.compare(ref, QQ.read_run(a.base))["all"]["kl"]
+    out = {"ref": a.ref, "base": a.base, "base_kl": kl0, "pair": [a.up, a.down], "gain": {}, "groups": []}
+    print(f"base (all MXFP4) KL {kl0:.5f}")
+    for spec in a.group:
+        blks, tsv = spec.split("=", 1)
+        bl = [int(x) for x in blks.split(",")]
+        kl = QQ.compare(ref, QQ.read_run(tsv))["all"]["kl"]
+        err = sum(s[f"{b}.up.{a.up}"]["err"] + s[f"{b}.down.{a.down}"]["err"] for b in bl)
+        g = (kl - kl0) / err
+        for b in bl:
+            out["gain"][str(b)] = g
+        out["groups"].append({"blocks": bl, "tsv": tsv, "kl": kl, "err": err, "gain": g})
+        print(f"blocks {blks:14s} KL {kl:.5f}  dKL {kl - kl0:.5f}  sum err {err:.4e}  gain {g:.4e}")
+    pathlib.Path(a.out).write_text(json.dumps(out, indent=1))
+    return 0
+
+
+def cmd_predict(a) -> int:
+    s = json.loads(pathlib.Path(a.sens).read_text())["groups"]
+    gain = {int(k): v for k, v in json.loads(pathlib.Path(a.gain).read_text())["gain"].items()}
+    for path in a.types:
+        t = json.loads(pathlib.Path(path).read_text())["types"]
+        kl = sum(g * (s[f"{b}.up.{t[f'{b}.up']}"]["err"] + s[f"{b}.down.{t[f'{b}.down']}"]["err"]) for b, g in gain.items())
+        print(f"{path}: predicted KL over MXFP4 experts {kl:.5f}")
     return 0
 
 
@@ -278,8 +321,21 @@ def main() -> int:
     p.add_argument("--types", default="")
     p.add_argument("--out", required=True)
     p.add_argument("--args")
+    p.add_argument("--gain", help="gain.json from the gain command: minimise predicted KL instead of sum err")
+    p = sub.add_parser("gain")
+    p.add_argument("--sens", required=True)
+    p.add_argument("--ref", required=True)
+    p.add_argument("--base", required=True)
+    p.add_argument("--group", action="append", required=True, help="B,B,B=SCORE.tsv")
+    p.add_argument("--up", default="q3_k")
+    p.add_argument("--down", default="q2_k")
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("predict")
+    p.add_argument("--sens", required=True)
+    p.add_argument("--gain", required=True)
+    p.add_argument("types", nargs="+", help="types.json files (alloc --out)")
     a = ap.parse_args()
-    return cmd_sens(a) if a.cmd == "sens" else cmd_alloc(a)
+    return {"sens": cmd_sens, "alloc": cmd_alloc, "gain": cmd_gain, "predict": cmd_predict}[a.cmd](a)
 
 
 if __name__ == "__main__":
