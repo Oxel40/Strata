@@ -2192,6 +2192,54 @@ static bool test_mtp_spec_sampling_single_step() {
 
 // Whole draft chains through nc_spec_verify_drafts on a toy model: the joint distribution of the first three emitted
 // tokens must equal the product of the target conditionals, whatever the draft depth.
+// nc_sampling_dist sorts only the head it uses (top_k, or the top_p prefix). It must give the same distribution as
+// sorting every candidate: same ids in the same order, same weights.
+static bool test_sampling_dist_prefix_sort() {
+    std::mt19937_64 rng(77);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    const int V = 262144;
+    std::vector<float> lg((size_t)V);
+    const NcSamplingParams cases[] = {{1.0f, 0.95f, 0.0f, 20}, {1.0f, 1.0f, 0.0f, 20}, {0.7f, 0.9f, 0.0f, 0},
+                                      {1.0f, 0.5f, 0.05f, 0}, {1.0f, 0.95f, 0.0f, 300000}, {1.3f, 0.99f, 0.0f, 0}};
+    bool ok = true;
+    double worst = 0.0;
+    for (int trial = 0; trial < 3; ++trial) {
+        for (auto& x : lg) x = nd(rng);
+        lg[(size_t)(trial * 1000)] = lg[(size_t)(trial * 1000 + 1)];          // a tie
+        for (const auto& sp : cases) {
+            NcSamplingDist d;
+            nc_sampling_dist(lg.data(), V, sp, d);
+            // reference: every candidate sorted (logit desc, id asc), the old algorithm
+            float mx = *std::max_element(lg.begin(), lg.end());
+            float cut = (sp.min_p > 0.0f && sp.min_p < 1.0f) ? mx + sp.temp * std::log(sp.min_p) : -1e30f;
+            std::vector<std::pair<float, int>> c;
+            for (int i = 0; i < V; ++i) if (lg[(size_t)i] >= cut) c.push_back({lg[(size_t)i], i});
+            std::sort(c.begin(), c.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second); });
+            if (sp.top_k > 0 && (int)c.size() > sp.top_k) c.resize((size_t)sp.top_k);
+            std::vector<double> pr(c.size());
+            double sum = 0.0;
+            const float inv_t = 1.0f / sp.temp;
+            for (size_t i = 0; i < c.size(); ++i) { pr[i] = std::exp((double)((c[i].first - mx) * inv_t)); sum += pr[i]; }
+            for (auto& x : pr) x /= sum;
+            size_t keep = pr.size();
+            if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+                double cum = 0.0;
+                for (size_t i = 0; i < pr.size(); ++i) { cum += pr[i]; if (cum >= (double)sp.top_p) { keep = i + 1; break; } }
+            }
+            if (d.ids.size() != keep) { ok = false; std::printf("  keep %zu vs %zu\n", d.ids.size(), keep); continue; }
+            for (size_t i = 0; i < keep; ++i) {
+                if (d.ids[i] != c[i].second) { ok = false; break; }
+                worst = std::max(worst, std::fabs(d.w[i] - pr[i]) / pr[i]);
+            }
+        }
+    }
+    ok = ok && worst < 1e-9;
+    std::printf("[%s] sampling distribution with a prefix sort == full sort (6 settings x 3 draws, V=262144): "
+                "max rel weight diff %.2e\n", ok ? "PASS" : "FAIL", worst);
+    return ok;
+}
+
 static bool test_mtp_spec_sampling_chain() {
     const int V = 8, L = 3;
     const long N = 1000000;
@@ -2690,6 +2738,7 @@ int main() {
     ok &= test_dsa_kv_quant_parity();
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
+    ok &= test_sampling_dist_prefix_sort();
     ok &= test_tekken_consecutive_turns();
     ok &= test_http_json_escape_utf8();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");

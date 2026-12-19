@@ -66,24 +66,58 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
     }
     if (cands.empty()) { set_greedy(); return; }
 
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
-
-    double sum = 0.0;
-    std::vector<double> probs(cands.size());
-    for (size_t i = 0; i < cands.size(); ++i) {
-        probs[i] = std::exp((double)((cands[i].first - max_l) * inv_t));
-        sum += probs[i];
-    }
-    const double inv_sum = 1.0 / sum;
-    for (auto& p : probs) p *= inv_sum;
-
-    size_t keep = probs.size();
-    if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-        double cum = 0.0;
-        for (size_t i = 0; i < probs.size(); ++i) {
-            cum += probs[i];
-            if (cum >= (double)sp.top_p) { keep = i + 1; break; }
+    // Only the head of the sorted list is used: the top_k, or the top_p prefix. Sorting all 262k candidates per token
+    // cost ~15 ms on the 7700X, so sort a prefix (ties by token id, which keeps the order deterministic).
+    const auto by_logit = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    };
+    const size_t n = cands.size();
+    std::vector<double> probs;
+    size_t keep = 0;
+    if (sp.top_k > 0) {
+        const size_t k = std::min(n, (size_t)sp.top_k);
+        if (k < n) std::nth_element(cands.begin(), cands.begin() + (std::ptrdiff_t)k, cands.end(), by_logit);
+        cands.resize(k);
+        std::sort(cands.begin(), cands.end(), by_logit);
+        double sum = 0.0;
+        probs.resize(k);
+        for (size_t i = 0; i < k; ++i) {
+            probs[i] = std::exp((double)((cands[i].first - max_l) * inv_t));
+            sum += probs[i];
+        }
+        const double inv_sum = 1.0 / sum;
+        for (auto& p : probs) p *= inv_sum;
+        keep = k;
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            for (size_t i = 0; i < k; ++i) {
+                cum += probs[i];
+                if (cum >= (double)sp.top_p) { keep = i + 1; break; }
+            }
+        }
+    } else {
+        double sum = 0.0;                                  // normalise over every candidate, as before
+        for (const auto& c : cands) sum += std::exp((double)((c.first - max_l) * inv_t));
+        const double inv_sum = 1.0 / sum;
+        const bool use_p = sp.top_p > 0.0f && sp.top_p < 1.0f;
+        size_t sorted = 0;
+        for (size_t k = std::min(n, (size_t)256);; k = std::min(n, k * 8)) {
+            std::partial_sort(cands.begin() + (std::ptrdiff_t)sorted, cands.begin() + (std::ptrdiff_t)k, cands.end(),
+                              by_logit);
+            probs.resize(k);
+            for (size_t i = sorted; i < k; ++i) probs[i] = std::exp((double)((cands[i].first - max_l) * inv_t)) * inv_sum;
+            sorted = k;
+            keep = k;
+            if (use_p) {
+                double cum = 0.0;
+                bool hit = false;
+                for (size_t i = 0; i < k; ++i) {
+                    cum += probs[i];
+                    if (cum >= (double)sp.top_p) { keep = i + 1; hit = true; break; }
+                }
+                if (hit) break;
+            }
+            if (k == n) break;
         }
     }
     d.ids.resize(keep);
