@@ -540,6 +540,24 @@ so the scale can be recomputed from the BF16 weights.
   - Unconfirmed: GGUFs that use i-quants for `ffn_down_exps` may lose quality this way.
 - *MXFP4 kept as is*: ggml re-quantizes MXFP4 values exactly (0 of 49,152 values differ). MXFP4 is therefore a
   4.25 bpw candidate with zero error, and it beats IQ4_XS.
+- *Second yardstick, llama.cpp* (`llama-perplexity --kl-divergence`, 80ca635e1 CPU build): the five quality-set
+  texts joined (`quality/qset-v1.txt`, sha256 `f68561e8…`), 7 chunks of 1,024 tokens, base logits from the BF16+MXFP4
+  GGUF (`quality/kld-base-mxfp4.bin`, PPL 3.3476). The two yardsticks agree to within their noise, so the engine's
+  `--score` measures what llama.cpp measures.
+- *Published GGUFs at about this size* (downloaded to `strata-nano/ext/`, 2026-12-19):
+
+  | GGUF | file | experts (up/down) | rest | llama.cpp KL / same top / PPL ratio | engine KL / top-1 / p99 |
+  |---|---:|---|---|---|---|
+  | M1 fit test (ours, no imatrix) | 38.6 GB | Q3_K / Q3_K+Q2_K, 3.29 bpw | Q8_0 + BF16 | 0.0622 / 91.19 % / 1.027 | 0.0589 / 90.33 % / 0.568 |
+  | ggml-org Q2_K | 44.2 GB | Q2_K / MXFP4 everywhere, 3.44 bpw | Q8_0 | 0.2289 / 83.31 % / 1.189 | (engine refuses the mixed pair) |
+  | mudler APEX-I-Compact | 46.2 GB | MXFP4 in 12 blocks, Q3_K/Q3_K in 16, 3.79 bpw | Q6_K/Q4_K | 0.0424 / 92.12 % / 1.026 | 0.0401 / 92.15 % / 0.345 |
+
+  - ggml-org's Q2_K puts the 2.6 bpw on `ffn_up_exps` and keeps the down projection exact; it is far worse than
+    the fit test at 5.6 GB more. The engine takes a block's experts only both MXFP4 or both K/i-quants, so it cannot
+    load that file; `nc_qsens.py alloc` therefore picks one (up, down) pair per block under the same rule.
+  - APEX-I-Compact is the reference to beat, but it is 7.6 GB larger than our 3.3 bpw target (38 GB, which is what
+    fits 64 GB RAM with the page cache and the OS). The fair comparisons are ours at 3.3 bpw against the fit test,
+    and ours at APEX's size against APEX.
 
 ### M4: Expert placement by routing profile
 

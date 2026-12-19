@@ -11,9 +11,9 @@
         routed_expert_norm and routed_expert_up_proj) against the exact MXFP4 experts. `err` = mean squared error
         over the mean square of that block's residual streams (the scale later blocks read it at).
     python tools/nc_qsens.py alloc --sens sens.json --bpw 3.3 --out types.json [--args quant-args.sh]
-        Exact knapsack: one type per group, total expert bits <= bpw, minimising the sum of `err`. Every group has
-        the same size (512 x 4096 x 768), so the budget is the mean bits per weight over the groups. --args writes the
-        llama-quantize --tensor-type lines for the choice (first matching pattern wins).
+        Exact knapsack: one (up, down) pair per block, total expert bits <= bpw, minimising the sum of `err`. Both
+        groups have the same size (512 x 4096 x 768), so the budget is the mean bits per weight. MXFP4 pairs only with
+        MXFP4 (the engine's rule). --args writes the llama-quantize --tensor-type lines (first matching pattern wins).
 
 Additive error over groups is an assumption; the end-to-end check is tools/nc_quality.py.
 """
@@ -194,61 +194,66 @@ def cmd_sens(a) -> int:
 
 
 def cmd_alloc(a) -> int:
+    """One (up, down) pair per MoE block. strata-nemochonk takes a block's experts either both MXFP4 or both K/i-quants
+    (nc_engine.cu: "unsupported GGUF expert quant pair"), so MXFP4 is only ever paired with MXFP4."""
     s = json.loads(pathlib.Path(a.sens).read_text())
     bpw = s["types"]
     allowed = set(a.types.split(",")) if a.types else set(bpw)
-    groups = sorted({(v["block"], v["group"]) for v in s["groups"].values()})
-    gtypes = {g: [t for t in sorted(bpw) if t in allowed and f"{g[0]}.{g[1]}.{t}" in s["groups"]] for g in groups}
-    types = sorted({t for g in groups for t in gtypes[g]})
-    for g in groups:
-        if not gtypes[g]:
-            raise SystemExit(f"no measurement for block {g[0]} {g[1]}")
-    # bits per 256 weights, integer
-    unit = {t: round(bpw[t] * 256 / 8) for t in types}
-    cap = int(a.bpw * 256 / 8 * len(groups) + 1e-9)
+    blocks = sorted({v["block"] for v in s["groups"].values()})
+
+    def measured(b, gr):
+        return [t for t in sorted(bpw) if t in allowed and f"{b}.{gr}.{t}" in s["groups"]]
+
+    unit = {t: round(bpw[t] * 256 / 8) for t in bpw}          # bytes per 256 weights
+    opts = {}
+    for b in blocks:
+        ups, downs = measured(b, "up"), measured(b, "down")
+        pairs = [(u, d) for u in ups for d in downs if (u == "mxfp4") == (d == "mxfp4")]
+        if not pairs:
+            raise SystemExit(f"block {b}: no usable (up, down) pair measured")
+        opts[b] = [(u, d, s["groups"][f"{b}.up.{u}"]["err"] + s["groups"][f"{b}.down.{d}"]["err"], unit[u] + unit[d])
+                   for u, d in pairs]
+    cap = int(a.bpw * 256 / 8 * 2 * len(blocks) + 1e-9)
     INF = float("inf")
     best = [0.0] + [INF] * cap
     choice: list[list[int]] = []
-    for b, gr in groups:
+    for b in blocks:
         nb = [INF] * (cap + 1)
         ch = [-1] * (cap + 1)
-        for k, t in enumerate(types):
-            if t not in gtypes[(b, gr)]:
-                continue
-            e, u = s["groups"][f"{b}.{gr}.{t}"]["err"], unit[t]
-            for used in range(cap - u + 1):
-                if best[used] < INF and best[used] + e < nb[used + u]:
-                    nb[used + u] = best[used] + e
-                    ch[used + u] = k
+        for k, (_, _, e, w) in enumerate(opts[b]):
+            for used in range(cap - w + 1):
+                if best[used] < INF and best[used] + e < nb[used + w]:
+                    nb[used + w] = best[used] + e
+                    ch[used + w] = k
         best = nb
         choice.append(ch)
     end = min(range(cap + 1), key=lambda i: best[i])
     if best[end] == INF:
-        raise SystemExit("budget too small for the cheapest type")
+        raise SystemExit("budget too small for the cheapest pair")
     pick = {}
     used = end
-    for gi in range(len(groups) - 1, -1, -1):
-        k = choice[gi][used]
-        pick[groups[gi]] = types[k]
-        used -= unit[types[k]]
-    mean_bpw = sum(bpw[pick[g]] for g in groups) / len(groups)
+    for bi in range(len(blocks) - 1, -1, -1):
+        u, d, _, w = opts[blocks[bi]][choice[bi][used]]
+        pick[blocks[bi]] = (u, d)
+        used -= w
+    mean_bpw = sum(bpw[u] + bpw[d] for u, d in pick.values()) / (2 * len(blocks))
     out = {"bpw_budget": a.bpw, "bpw": mean_bpw, "err_sum": best[end],
-           "types": {f"{b}.{gr}": pick[(b, gr)] for b, gr in groups}}
-    for t in types:
-        u = [f"{b}.{gr}" for b, gr in groups if pick[(b, gr)] == t]
-        print(f"{t:8s} {len(u):3d} groups: {' '.join(u)}")
+           "types": {f"{b}.up": pick[b][0] for b in blocks} | {f"{b}.down": pick[b][1] for b in blocks}}
+    for b in blocks:
+        print(f"block {b:2d}: up {pick[b][0]:8s} down {pick[b][1]}")
     print(f"mean {mean_bpw:.4f} bpw (budget {a.bpw}), sum err {best[end]:.4e}")
-    for gr in ("up", "down"):                            # one type for every block of a group, for comparison
-        for t in types:
-            gs = [g for g in groups if g[1] == gr]
-            if all(t in gtypes[g] for g in gs):
-                print(f"  all {gr} {t}: sum err {sum(s['groups'][f'{b}.{gr}.{t}']['err'] for b, _ in gs):.4e}")
+    for u, d in sorted({(u, d) for b in blocks for u, d, _, _ in opts[b]}):   # one pair everywhere, for comparison
+        if all(any((x, y) == (u, d) for x, y, _, _ in opts[b]) for b in blocks):
+            e = sum(next(v for x, y, v, _ in opts[b] if (x, y) == (u, d)) for b in blocks)
+            print(f"  everywhere {u}/{d}: {(bpw[u] + bpw[d]) / 2:.4f} bpw, sum err {e:.4e}")
     pathlib.Path(a.out).write_text(json.dumps(out, indent=1))
     if a.args:
-        name = {"up": "ffn_up_exps", "down": "ffn_down_exps"}
-        lines = [f"--tensor-type 'blk\\.{b}\\.{name[gr]}={pick[(b, gr)]}'" for b, gr in groups]
-        pathlib.Path(a.args).write_text("# nc_qsens.py alloc: expert types per group\nNC_EXPERT_ARGS=(\n  " +
-                                        "\n  ".join(lines) + "\n)\n")
+        lines = []
+        for b in blocks:
+            lines.append(f"--tensor-type 'blk\\.{b}\\.ffn_up_exps={pick[b][0]}'")
+            lines.append(f"--tensor-type 'blk\\.{b}\\.ffn_down_exps={pick[b][1]}'")
+        pathlib.Path(a.args).write_text("# nc_qsens.py alloc: expert types per block (put before DENSE_ARGS)\n"
+                                        "NC_EXPERT_ARGS=(\n  " + "\n  ".join(lines) + "\n)\n")
     return 0
 
 
