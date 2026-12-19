@@ -904,7 +904,8 @@ static void bench_cpu_mxfp4_decode() {
     const double eb = (double)(xs[0].p1.size() + xs[0].s1.size() + xs[0].p2.size() + xs[0].s2.size());
     for (int nthr : {13, 8}) {
         CpuMxfp4Pool pool(nthr);
-        for (int n : {1, 3, 6}) {
+        for (int rows : {1, 2, 3}) for (int n : {1, 3, 6}) {
+            if (rows > 1 && n != 3) continue;
             const int reps = 300;
             int ec = 0;
             double t = 0;
@@ -915,16 +916,17 @@ static void bench_cpu_mxfp4_decode() {
                     const Ex& x = xs[(size_t)(ec++ % NE)];
                     cg.fmt = ExpertFmt::MXFP4;
                     cg.w1_packed = x.p1.data(); cg.w1_scale = x.s1.data(); cg.w2_packed = x.p2.data(); cg.w2_scale = x.s2.data();
-                    cg.count = 1; cg.token_idx[0] = 0; cg.weight[0] = 0.3f;
+                    cg.count = rows;
+                    for (int q = 0; q < rows; ++q) { cg.token_idx[q] = q; cg.weight[q] = 0.3f; }
                 }
                 std::fill(out.begin(), out.end(), 0.0f);
                 const auto t0 = std::chrono::steady_clock::now();
-                pool.run_groups(gs.data(), n, lat.data(), out.data(), 1, L, I, 16.0f);
+                pool.run_groups(gs.data(), n, lat.data(), out.data(), rows, L, I, 16.0f);
                 t += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
             }
             const double us = t / reps;
-            std::printf("[BENCH] CPU pool %2d threads, %d MXFP4 experts x 1 token: %7.1f us (%.1f GB/s of weights)\n",
-                        nthr, n, us, n * eb / (us * 1e3));
+            std::printf("[BENCH] CPU pool %2d threads, %d MXFP4 experts x %d tokens: %7.1f us (%.1f GB/s of weights)\n",
+                        nthr, n, rows, us, n * eb / (us * 1e3));
         }
     }
 }
@@ -947,7 +949,8 @@ static void bench_cpu_kquant_decode() {
     for (auto& v : lat) v = std::uniform_real_distribution<float>(-1, 1)(rng);
     for (int nthr : {13, 8, 6, 4}) {
         CpuMxfp4Pool pool(nthr);
-        for (int n : {1, 3, 6}) {
+        for (int rows : {1, 2, 3}) for (int n : {1, 3, 6}) {
+            if (rows > 1 && n != 3) continue;
             const int reps = 300;
             int ec = 0;
             double t = 0;
@@ -957,11 +960,12 @@ static void bench_cpu_kquant_decode() {
                     auto& cg = gs[(size_t)j];
                     cg.fmt = ExpertFmt::KQUANT; cg.w1_qtype = qt; cg.w2_qtype = qt;
                     cg.w1_packed = w1[(size_t)(ec % NE)].data(); cg.w2_packed = w2[(size_t)(ec % NE)].data(); ++ec;
-                    cg.count = 1; cg.token_idx[0] = 0; cg.weight[0] = 0.3f;
+                    cg.count = rows;
+                    for (int q = 0; q < rows; ++q) { cg.token_idx[q] = q; cg.weight[q] = 0.3f; }
                 }
                 std::fill(out.begin(), out.end(), 0.0f);
                 const auto t0 = std::chrono::steady_clock::now();
-                pool.run_groups(gs.data(), n, lat.data(), out.data(), 1, L, I, 16.0f);
+                pool.run_groups(gs.data(), n, lat.data(), out.data(), rows, L, I, 16.0f);
                 t += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
             }
             const double us = t / reps;

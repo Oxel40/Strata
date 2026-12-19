@@ -128,6 +128,7 @@ void print_usage() {
         "  --stream-ring MB       VRAM for the expert stream ring (default: 256)\n"
         "  --stream-cpu-us X      CPU cost per (token, expert) row for the CPU/stream split (default: 40)\n"
         "  --stream-gbps X        Host-to-GPU bandwidth for the CPU/stream split (default: 25)\n"
+        "  --stream-decode-us X   Decode/MTP-verify steps stream cold experts too; X = CPU us per cold expert in the split (default: 30, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
@@ -141,6 +142,7 @@ void print_usage() {
         "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
         "  --mtp-depth-sample K   MTP depth cap when sampling (temperature > 0); 0 = --mtp-depth (default: 1)\n"
+        "  --mtp-draft-vocab N    MTP drafts pick among the first N token ids only (cheaper draft head); 0 = all (default: 0)\n"
         "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
@@ -658,6 +660,7 @@ int main(int argc, char** argv) {
         else if (a == "--stream-ring") opts.stream_ring_mb = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--stream-cpu-us") opts.stream_cpu_us = std::atof(nx().c_str());
         else if (a == "--stream-gbps") opts.stream_gbps = std::atof(nx().c_str());
+        else if (a == "--stream-decode-us") opts.stream_decode_us = std::max(0.0, std::atof(nx().c_str()));
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
@@ -670,6 +673,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--mtp-depth-sample") opts.mtp_depth_sample = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--mtp-draft-vocab") opts.mtp_draft_vocab = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mmproj") opts.mmproj_path = nx();

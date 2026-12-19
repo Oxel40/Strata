@@ -42,10 +42,14 @@ struct NcEngineOpts {
     int stream_ring_mb = 256;           // --stream-ring MB: VRAM for the ring (4 parts)
     double stream_cpu_us = 40.0;        // --stream-cpu-us: CPU time per (token, expert) row, for the split
     double stream_gbps = 25.0;          // --stream-gbps: host-to-GPU bandwidth, for the split
+    // Decode streaming: a step of at most 6 tokens (decode, MTP verify) also streams some cold experts through the ring
+    // while the CPU runs the rest, split by stream_decode_us (CPU time per cold expert; + 1/5 of it per extra token).
+    double stream_decode_us = 30.0;     // --stream-decode-us (a tuning knob: 25-40 measured best); 0 = all cold on CPU
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     int mtp_depth_sample = 1;           // --mtp-depth-sample: depth cap when sampling (temperature > 0); 0 = mtp_depth.
+    int mtp_draft_vocab = 0;            // --mtp-draft-vocab: MTP drafts take the argmax over the first N token ids; 0 = all.
                                         // Fewer drafts are accepted when sampling: on C1/MXQ8 at T 1, depth 1 beats 2 by ~12 %.
     bool mtp_adaptive = true;           // --mtp-adaptive 0|1: dynamically adapt draft depth to acceptance EMA
     bool mtp_sample = true;             // also draft for temperature > 0 (exact speculative sampling, step_mtp_sample)

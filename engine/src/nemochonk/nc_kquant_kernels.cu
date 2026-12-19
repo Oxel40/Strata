@@ -1350,7 +1350,8 @@ __device__ __forceinline__ DstT cvt_f32_dst(float v) {
 
 template <typename DstT>
 __global__ void __launch_bounds__(128, 8)
-k_dequant_q4k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+k_dequant_q4k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb,
+              uint32_t row_sb = 1, uint32_t row_pad = 0) {
     const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (sb >= nsb) return;
@@ -1358,7 +1359,7 @@ k_dequant_q4k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
     const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(p));
     const float d    = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
     const float dmin = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
-    DstT* y = dst + sb * 256;
+    DstT* y = dst + sb * 256 + (int64_t)((uint32_t)sb / row_sb) * row_pad;   // row pitch K + row_pad
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         const uint32_t sh = (uint32_t)(g & 1) * 16u;
@@ -1376,7 +1377,8 @@ k_dequant_q4k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
 
 template <typename DstT>
 __global__ void __launch_bounds__(128, 8)
-k_dequant_q5k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+k_dequant_q5k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb,
+              uint32_t row_sb = 1, uint32_t row_pad = 0) {
     const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (sb >= nsb) return;
@@ -1385,7 +1387,7 @@ k_dequant_q5k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
     const float d    = __half2float(__ushort_as_half((uint16_t)(hdr.x & 0xFFFFu)));
     const float dmin = __half2float(__ushort_as_half((uint16_t)(hdr.x >> 16)));
     const uint8_t hbyte = __ldg(p + 16 + lane);
-    DstT* y = dst + sb * 256;
+    DstT* y = dst + sb * 256 + (int64_t)((uint32_t)sb / row_sb) * row_pad;   // row pitch K + row_pad
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
         const uint32_t sh = (uint32_t)(g & 1) * 16u;
@@ -1405,14 +1407,15 @@ k_dequant_q5k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
 
 template <typename DstT>
 __global__ void __launch_bounds__(128, 8)
-k_dequant_q6k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+k_dequant_q6k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb,
+              uint32_t row_sb = 1, uint32_t row_pad = 0) {
     const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (sb >= nsb) return;
     const uint8_t* p = src + sb * 210;
     const float d = ld_f16_f32(p + 208);
     const int is = lane >> 4;
-    DstT* y = dst + sb * 256;
+    DstT* y = dst + sb * 256 + (int64_t)((uint32_t)sb / row_sb) * row_pad;   // row pitch K + row_pad
     #pragma unroll
     for (int n = 0; n < 2; ++n) {
         const uint8_t ql0 = __ldg(p + 64 * n + lane);
@@ -1435,7 +1438,8 @@ k_dequant_q6k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
 
 template <typename DstT>
 __global__ void __launch_bounds__(128, 8)
-k_dequant_q3k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb) {
+k_dequant_q3k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nsb,
+              uint32_t row_sb = 1, uint32_t row_pad = 0) {
     const int64_t sb = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (sb >= nsb) return;
@@ -1443,7 +1447,7 @@ k_dequant_q3k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
     const float d = ld_f16_f32(p + 108);
     const uint8_t hm = __ldg(p + lane);
     const int sub = lane >> 4;
-    DstT* y = dst + sb * 256;
+    DstT* y = dst + sb * 256 + (int64_t)((uint32_t)sb / row_sb) * row_pad;   // row pitch K + row_pad
     #pragma unroll
     for (int n = 0; n < 2; ++n) {
         const uint8_t qbyte = __ldg(p + 32 + 32 * n + lane);
@@ -1465,14 +1469,15 @@ k_dequant_q3k(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t n
 
 template <typename DstT>
 __global__ void __launch_bounds__(128, 8)
-k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nb) {
+k_dequant_q8_0(const uint8_t* __restrict__ src, DstT* __restrict__ dst, int64_t nb,
+               uint32_t row_sb = 1, uint32_t row_pad = 0) {
     const int64_t b = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (b >= nb) return;
     const uint8_t* p = src + b * 34;
     const float d = ld_f16_f32(p);
     const int8_t q = (int8_t)__ldg(p + 2 + lane);
-    dst[b * 32 + lane] = cvt_f32_dst<DstT>(d * (float)q);
+    dst[b * 32 + (int64_t)((uint32_t)b / row_sb) * row_pad + lane] = cvt_f32_dst<DstT>(d * (float)q);
 }
 
 __global__ void k_kq_bf16_to_f16(const __nv_bfloat16* __restrict__ in, __half* __restrict__ out, int64_t n) {
@@ -1865,20 +1870,28 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
     }
 }
 
+// row_k > 0 with ld > row_k: the rows (row_k elements, a multiple of 256) are written with pitch ld.
 template <typename DstT>
-void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t total_elems, cudaStream_t stream) {
+void launch_dequant_t(NcQuantType qt, const uint8_t* src, DstT* dst, int64_t total_elems, cudaStream_t stream,
+                      int row_k = 0, int ld = 0) {
+    const bool pitched = row_k > 0 && ld > row_k;
+    const uint32_t pad = pitched ? (uint32_t)(ld - row_k) : 0u;
     if (qt == NcQuantType::Q8_0) {
         int64_t nb = total_elems / 32;
-        k_dequant_q8_0<DstT><<<(int)((nb + 3) / 4), 128, 0, stream>>>(src, dst, nb);
+        const uint32_t rsb = pitched ? (uint32_t)(row_k / 32) : 1u;
+        k_dequant_q8_0<DstT><<<(int)((nb + 3) / 4), 128, 0, stream>>>(src, dst, nb, rsb, pad);
     } else {
         int64_t nsb = total_elems / 256;
         int blocks = (int)((nsb + 3) / 4);
-        if (qt == NcQuantType::Q4_K)      k_dequant_q4k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
-        else if (qt == NcQuantType::Q6_K) k_dequant_q6k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
-        else if (qt == NcQuantType::Q5_K) k_dequant_q5k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
-        else if (qt == NcQuantType::Q3_K) k_dequant_q3k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb);
+        const uint32_t rsb = pitched ? (uint32_t)(row_k / 256) : 1u;
+        if (qt == NcQuantType::Q4_K)      k_dequant_q4k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb, rsb, pad);
+        else if (qt == NcQuantType::Q6_K) k_dequant_q6k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb, rsb, pad);
+        else if (qt == NcQuantType::Q5_K) k_dequant_q5k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb, rsb, pad);
+        else if (qt == NcQuantType::Q3_K) k_dequant_q3k<DstT><<<blocks, 128, 0, stream>>>(src, dst, nsb, rsb, pad);
     }
 }
+
+
 
 
 // ============================================================================
@@ -2353,6 +2366,19 @@ void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
     k_quant_bf16_to_act_img<<<grid, 128, 0, stream>>>(x, act_img, M, K, cs, dsz);
 }
 
+// The leading dimension for a prefill GEMM with inner dimension K. On HIP (measured on gfx1101 with hipBLASLt bf16)
+// a K that is a multiple of 256 elements runs the GEMM at 20-40 TFLOP/s; the same GEMM with both operands stored
+// with pitch K + 64 runs at ~65 (N 9216 M 2048 K 3072: 3.0 -> 1.8 ms; K 4096: 2.5 -> 0.8 ms). NC_GEMM_PAD=0: off.
+int nc_gemm_pad_ld(int M, int K) {
+#if defined(STRATA_USE_HIP)
+    static const bool off = [] { const char* e = std::getenv("NC_GEMM_PAD"); return e != nullptr && e[0] == '0'; }();
+    if (!off && M >= 64 && K >= 512 && (K % 256) == 0) return K + 64;
+#else
+    (void)M;
+#endif
+    return K;
+}
+
 void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
                         int64_t total_elems, cudaStream_t stream) {
     launch_dequant_t<__nv_bfloat16>(qt, src, dst, total_elems, stream);
@@ -2481,6 +2507,16 @@ void nc_kquant_linear(cublasHandle_t handle,
     float alpha = 1.0f, beta = 0.0f;
     cublasSetStream(handle, stream);
     if (has_bf16_tc) {
+        const int ld = nc_gemm_pad_ld(M, K);
+        if (ld != K && (scratch_elems == 0 || (size_t)ld * ((size_t)N + (size_t)M) <= scratch_elems)) {
+            __nv_bfloat16* a_pad = deq_scratch + (size_t)N * ld;
+            launch_dequant_t<__nv_bfloat16>(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream, K, ld);
+            cudaMemcpy2DAsync(a_pad, (size_t)ld * 2, A, (size_t)K * 2, (size_t)K * 2, (size_t)M, cudaMemcpyDeviceToDevice, stream);
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         deq_scratch, CUDA_R_16BF, ld, a_pad, CUDA_R_16BF, ld, &beta,
+                         C, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            return;
+        }
         nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,
@@ -2615,6 +2651,16 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
     float alpha = 1.0f, beta = 0.0f;
     cublasSetStream(handle, stream);
     if (has_bf16_tc) {
+        const int ld = nc_gemm_pad_ld(M, K);
+        if (ld != K && (scratch_elems == 0 || (size_t)ld * ((size_t)N + (size_t)M) <= scratch_elems)) {
+            __nv_bfloat16* a_pad = deq_scratch + (size_t)N * ld;
+            launch_dequant_t<__nv_bfloat16>(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream, K, ld);
+            cudaMemcpy2DAsync(a_pad, (size_t)ld * 2, A, (size_t)K * 2, (size_t)K * 2, (size_t)M, cudaMemcpyDeviceToDevice, stream);
+            cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
+                         deq_scratch, CUDA_R_16BF, ld, a_pad, CUDA_R_16BF, ld, &beta,
+                         C, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            return;
+        }
         nc_dequant_to_bf16(W.qtype, W.raw, deq_scratch, (int64_t)N * K, stream);
         cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha,
                      deq_scratch, CUDA_R_16BF, K, A, CUDA_R_16BF, K, &beta,

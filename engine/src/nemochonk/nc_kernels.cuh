@@ -163,6 +163,8 @@ void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cuda
 void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
                               int M, int K, cudaStream_t stream);
 
+// The leading dimension a prefill GEMM with inner dimension K stores its operands with (K, or K + 64 on HIP).
+int nc_gemm_pad_ld(int M, int K);
 void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
                         int64_t total_elems, cudaStream_t stream);
 

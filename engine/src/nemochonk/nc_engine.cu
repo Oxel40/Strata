@@ -105,8 +105,9 @@ struct WideConnWeights {
 };
 
 struct GdpWeights {
-    int fused_in_mode = 0;     // 6 = [q,k,v,g,d,b], 5 = [q,k,g,d,b] + separate wv, 0 = unfused
+    int fused_in_mode = 0;     // 6 = [q,k,v,g,d,b], 5 = [q,k,g,d,b] + separate wv, 4 = [q,k,v,g] + [d,b], 0 = unfused
     NcLinearWeight w_fused_in;
+    NcLinearWeight w_fused_db; // mode 4: [decay, beta] stacked (another type than [q,k,v,g], e.g. BF16 next to Q8_0)
     NcLinearWeight wq, wk, wv, wo_gate, w_decay, w_beta, wo;
     __nv_bfloat16* q_conv1d = nullptr;
     __nv_bfloat16* k_conv1d = nullptr;
@@ -988,6 +989,7 @@ struct NcEngine::Impl {
     int    stream_min_chunk = 0;            // opts.stream_min_chunk, 0 when no ring was allocated
     double stream_cpu_us = 40.0;
     double stream_gbps = 25.0;
+    double stream_decode_us = 0.0;
 
     std::unique_ptr<CpuMxfp4Pool> cpu_pool;
 
@@ -1891,7 +1893,33 @@ struct NcEngine::Impl {
             if (stacked) {
                 w.fused_in_mode = 5;
                 if (!gguf_upload_linear(g, bpref + ".attn_v.weight", dv, H, w.wv, err)) return false;
-            } else {
+            }
+        }
+        if (!stacked) {
+            // [q,k,v,g] in one type and [decay, beta] in another (MXQ8: Q8_0 and BF16): two GEMVs instead of six.
+            std::vector<std::pair<std::string, int>> items4 = {
+                {bpref + ".attn_q.weight", dq},
+                {bpref + ".attn_k.weight", dk},
+                {bpref + ".attn_v.weight", dv},
+                {bpref + ".attn_gate.weight", dg},
+            };
+            std::vector<std::pair<std::string, int>> items2 = {
+                {bpref + ".ssm_alpha.weight", dd},
+                {bpref + ".ssm_beta.weight", db},
+            };
+            const GgufTensorInfo* ta = gguf.find(items2[0].first);
+            const GgufTensorInfo* tb = gguf.find(items2[1].first);
+            const bool db_ok = ta && tb && ta->qtype == tb->qtype &&
+                               (nc_qtype_is_kquant(ta->qtype) || ta->qtype == NcQuantType::BF16 ||
+                                ta->qtype == NcQuantType::F16 || ta->qtype == NcQuantType::F32);
+            if (db_ok && !gguf_try_upload_linear_stacked(g, items4, H, w.w_fused_in, stacked, err)) return false;
+            if (stacked) {
+                bool stacked2 = false;
+                if (!gguf_try_upload_linear_stacked(g, items2, H, w.w_fused_db, stacked2, err)) return false;
+                if (!stacked2) { err = "GDP [decay, beta] stack failed: " + bpref; return false; }
+                w.fused_in_mode = 4;
+            }
+            if (!stacked) {
                 w.fused_in_mode = 0;
                 if (!gguf_upload_linear(g, bpref + ".attn_q.weight", dq, H, w.wq, err)) return false;
                 if (!gguf_upload_linear(g, bpref + ".attn_k.weight", dk, H, w.wk, err)) return false;
@@ -2310,7 +2338,7 @@ struct NcEngine::Impl {
         const __nv_bfloat16* p_b = g.d_gdp_beta;
 
         const uint8_t* x_q8 = x_q8_pre;
-        if (!x_q8 && T <= 6 && (w.fused_in_mode == 5 || w.fused_in_mode == 0) &&
+        if (!x_q8 && T <= 6 && (w.fused_in_mode == 5 || w.fused_in_mode == 4 || w.fused_in_mode == 0) &&
             (nc_qtype_is_kquant(w.w_fused_in.qtype) || nc_qtype_is_kquant(w.wv.qtype) || nc_qtype_is_kquant(w.wq.qtype))) {
             nc_quant_bf16_to_act_img(x_in, g.d_act_q8, T, cfg.dim, g.stream);
             x_q8 = g.d_act_q8;
@@ -2343,6 +2371,24 @@ struct NcEngine::Impl {
                 nc_split_5_bf16(g.d_gdp_fused,
                                 g.d_gdp_q, dq, g.d_gdp_k, dk,
                                 g.d_gdp_gate, dg, g.d_gdp_decay, dd, g.d_gdp_beta, db, T, g.stream);
+            }
+        } else if (w.fused_in_mode == 4) {
+            const int n4 = dq + dk + dv + dg;
+            __nv_bfloat16* db_out = g.d_gdp_fused + (size_t)T * n4;     // d_gdp_fused holds T * (n4 + dd + db)
+            nc_linear(g.cublas, x_in, w.w_fused_in, g.d_gdp_fused, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
+            nc_linear(g.cublas, x_in, w.w_fused_db, db_out, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
+            if (T == 1) {
+                p_q = g.d_gdp_fused;
+                p_k = p_q + dq;
+                p_v = p_k + dk;
+                p_g = p_v + dv;
+                p_d = db_out;
+                p_b = db_out + dd;
+            } else {
+                nc_split_6_bf16(g.d_gdp_fused, g.d_gdp_q, dq, g.d_gdp_k, dk, g.d_gdp_v, dv, g.d_gdp_gate, dg,
+                                nullptr, 0, nullptr, 0, T, g.stream);
+                nc_split_6_bf16(db_out, g.d_gdp_decay, dd, g.d_gdp_beta, db, nullptr, 0, nullptr, 0,
+                                nullptr, 0, nullptr, 0, T, g.stream);
             }
         } else {
             nc_linear(g.cublas, x_in, w.wq, g.d_gdp_q, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
@@ -2688,7 +2734,10 @@ struct NcEngine::Impl {
             }
             // Prefill streaming: which cold experts go to the GPU ring. Fewest rows first stay on the CPU while the
             // CPU's time (rows x stream_cpu_us) stays under the copy time of the experts left to stream.
-            const bool do_stream = stream_min_chunk > 0 && T >= stream_min_chunk && !can_grp_pkt &&
+            // Small steps (decode, MTP verify) stream too when the CPU would be the critical path: there the cost is per
+            // expert (its weights are read once for all its rows), stream_decode_us plus a fifth of it per extra row.
+            const bool small_t = T <= GpuCtx::SINGLE_D2H_MAX_T && stream_decode_us > 0.0;
+            const bool do_stream = stream_min_chunk > 0 && ((T >= stream_min_chunk && !can_grp_pkt) || small_t) &&
                                    g.d_stream_ring != nullptr && m.stream_ok &&
                                    m.eb.total() <= g.stream_slot_bytes;
             if (do_stream) {
@@ -2703,10 +2752,12 @@ struct NcEngine::Impl {
                 std::sort(stream_cands.begin(), stream_cands.end());
                 const double t_e = (double)m.eb.total() / (stream_gbps * 1e3);   // us per expert copy
                 double t_stream = t_e * (double)stream_cands.size(), t_cpu = 0.0;
+                auto cpu_cost = [&](int rows) {
+                    return small_t ? stream_decode_us * (1.0 + 0.2 * (double)(rows - 1)) : rows * stream_cpu_us;
+                };
                 size_t k = 0;
-                while (k < stream_cands.size() &&
-                       t_cpu + stream_cands[k].first * stream_cpu_us <= t_stream - t_e) {
-                    t_cpu += stream_cands[k].first * stream_cpu_us;
+                while (k < stream_cands.size() && t_cpu + cpu_cost(stream_cands[k].first) <= t_stream - t_e) {
+                    t_cpu += cpu_cost(stream_cands[k].first);
                     t_stream -= t_e;
                     ++k;
                 }
@@ -3038,6 +3089,9 @@ struct NcEngine::Impl {
         const int L = cfg.expert_latent_dim;
         const int I = cfg.expert_hidden_dim;
 
+        const GpuExpertGroup* dg_grps = plan.use_group_pkt ? g.d_group_pkt[plan.grp_pkt_slot].groups  : g.d_groups;
+        const int32_t*        dg_toks = plan.use_group_pkt ? g.d_group_pkt[plan.grp_pkt_slot].tok_idx : g.d_task_tok;
+        const float*          dg_wts  = plan.use_group_pkt ? g.d_group_pkt[plan.grp_pkt_slot].weights : g.d_task_wt;
         if (plan.n_gpu_tasks > 0) {
             const uint8_t* const* dp_w1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].w1_ptrs : g.d_w1_ptrs;
             const uint8_t* const* dp_s1 = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].s1_ptrs : g.d_s1_ptrs;
@@ -3046,9 +3100,6 @@ struct NcEngine::Impl {
             const int32_t*        dp_tk = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].tok_idx : g.d_task_tok;
             const float*          dp_wt = plan.use_task_pkt ? g.d_task_pkt[plan.pkt_slot].weights : g.d_task_wt;
 
-            const GpuExpertGroup* dg_grps = plan.use_group_pkt ? g.d_group_pkt[plan.grp_pkt_slot].groups  : g.d_groups;
-            const int32_t*        dg_toks = plan.use_group_pkt ? g.d_group_pkt[plan.grp_pkt_slot].tok_idx : g.d_task_tok;
-            const float*          dg_wts  = plan.use_group_pkt ? g.d_group_pkt[plan.grp_pkt_slot].weights : g.d_task_wt;
 
             if (m.is_kquant) {
                 if (!plan.use_grouped_gpu) {
@@ -3091,15 +3142,15 @@ struct NcEngine::Impl {
             const bool first = (plan.n_gpu_tasks == 0 && b == 0);
             if (m.is_kquant) {
                 nc_kquant_experts_gpu_grouped(
-                    m.w1_qtype, m.w2_qtype, first ? g.d_latent_in : nullptr, T,
-                    g.d_groups + g0, ng, plan.stream_tasks_end,
-                    g.d_task_tok, g.d_task_wt, g.d_moe_inter,
+                    m.w1_qtype, m.w2_qtype, (first && T > 6) ? g.d_latent_in : nullptr, T,
+                    dg_grps + g0, ng, plan.stream_tasks_end,
+                    dg_toks, dg_wts, g.d_moe_inter,
                     g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream, T >= 32);
             } else {
                 nc_mxfp4_experts_gpu_grouped(
-                    g.d_latent_in, g.d_groups + g0, ng,
-                    g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
+                    g.d_latent_in, dg_grps + g0, ng,
+                    dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
                     (NC_HAVE_MXFP4_TC && T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
                     T >= 32 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4);
@@ -3932,6 +3983,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             need = std::max(std::max(g.max_linear_elems, max_q) + (size_t)Tmax * g.max_linear_io, f32_io_need);
         } else if (max_q > 0) {
             need = std::max(max_q, f32_io_need);
+            if (nc_gemm_pad_ld(Tmax, 1024) != 1024) {   // padded weights + padded activations (nc_gemm_pad_ld: K >= 512)
+                need = std::max(need, max_q + max_q / 8 + (size_t)Tmax * (g.max_linear_io + 64));
+            }
         }
         if (need > 0) {
             if (!(g.d_fp8_deq = g.dev_alloc<__nv_bfloat16>(need, err))) return false;
@@ -4243,6 +4297,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->stream_min_chunk = 0;
     impl_->stream_cpu_us = std::max(1.0, opts.stream_cpu_us);
     impl_->stream_gbps = std::max(0.5, opts.stream_gbps);
+    impl_->stream_decode_us = std::max(0.0, opts.stream_decode_us);
     impl_->stream_mark.assign((size_t)std::max(1, cfg_.num_experts), 0);
     bool any_ring = false;
     for (const auto& g : impl_->gpus) any_ring = any_ring || (g.d_stream_ring != nullptr);
@@ -4995,13 +5050,18 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         int cur_tok = last_token;
         __nv_bfloat16* cur_h = gl.d_saved_last_h;
 
+        // A draft only has to be a likely token: the verify below keeps the output exact for any deterministic draft.
+        // With --mtp-draft-vocab N the draft head reads only the first N rows of the output matrix (the tokenizer's
+        // most frequent ids; every weight format stores whole rows), so a draft costs far less than the full head.
+        NcLinearWeight draft_head = gl.output_w;
+        if (opts_.mtp_draft_vocab > 0 && opts_.mtp_draft_vocab < draft_head.N) draft_head.N = opts_.mtp_draft_vocab;
         for (int d = 0; d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
             cur_h = gl.d_final_h;
-            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            nc_linear_f32(gl.cublas, gl.d_final_h, draft_head, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+            nc_argmax_f32(gl.d_logits, draft_head.N, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             cudaStreamSynchronize(gl.stream);
