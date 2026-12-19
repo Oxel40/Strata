@@ -505,6 +505,11 @@ so the scale can be recomputed from the BF16 weights.
     3.4 ms of its 16.4 ms per token at ~500 GB/s (unconfirmed estimate from sizes).
   - Prefill on K-quant experts is slower than on MXFP4; APEX's K-quant blocks are all Q3_K/Q3_K and it still
     prefills fast, so Q2_K (in BK's down projections) is the likely slow kernel (unconfirmed).
+  - Confirmed with C1 (calibrated, only Q3_K/Q3_K or MXFP4/MXFP4 pairs, MXFP4 in blocks 12–15 and 32, Q8_0
+    dense, 45.87 GB): KL 0.0305, prefill 120 / 355 / 417, decode 53.6–54.2. Dropping Q2_K gives +60 % prefill and
+    +10 % decode over BK, for +0.003 KL.
+  - These prefill numbers are cold: the bench's second repeat of C1 at 512 tokens prefilled 243 tok/s instead of
+    123, with the experts promoted in the first run still in VRAM.
 - *Python parser tests*: `terminal/tests/test_setup_nemochonk.py`, 23 passed (dialect, `[THINK]`,
   `[TOOL_CALLS]`/`[ARGS]`, malformed args, `render_v15_prompt` vs `nc_tekken.hpp`). #10138's review point about
   `[CALLS]` is fixed in the merged dialect (both tags are parsed).
@@ -655,6 +660,25 @@ so the scale can be recomputed from the BF16 weights.
   about 15 points. A profile helps only the cold start. What remains to measure on the card: the PCIe cost of the
   swaps (this replay counts hits, not time), and the numerics issue from M3 (promotion makes outputs depend on
   history at the near-tie level).
+- *On the card* (C1, bench prompt, `--pp 512,4096 --tg 256`, 2026-12-19, commit `a4daec960`):
+
+  | placement | prefill 512 / 4K | decode | VRAM hits |
+  |---|---|---:|---:|
+  | static (`--promote 0`), no profile | 118 / 120 | 39.5 / 42.3 | 27 % |
+  | static, calibration profile | 147 / 140 | 45.3 / 48.6 | 36–42 % |
+  | `--promote 1` | 124 / 308 | 54.5 / 53.6 | 75 % |
+  | `--promote 3` (default) | 120 / 355 | 53.6–54.2 | 73–77 % |
+  | `--promote 3` + calibration profile | 154 / 327 | 54.9 / 53.8 | 76 % |
+  | `--promote 8` | 125 / 380 | 57.5 / 54.4 | 72–75 % |
+
+  Single runs; differences of a few percent are within run-to-run noise (not measured). Dynamic promotion is worth
+  about 30 % in decode and almost 3x in prefill, as the simulator predicted; the profile helps a cold start.
+- *Placement changes the numbers slightly.* C1 scored on the quality set with `--promote 3` against `--promote 0`:
+  KL 0.0021 between the two runs, top-1 agreement 98.2 %; against the official weights 0.0307 vs 0.0305. That is
+  the BF16 floor's size (0.0019 on the M2 set), and quality is unchanged, but it breaks this milestone's rule that
+  placement must not change logits. The cause is that the CPU and GPU expert kernels round differently (M3).
+  Keeping the rule means bit-identical CPU and GPU kernels; relaxing it to "within the floor, quality unchanged" is
+  the user's decision (asked 2026-12-19).
 
 ### M5: MTP
 
@@ -665,6 +689,26 @@ so the scale can be recomputed from the BF16 weights.
   cobra91 measured MTP *slower* at 50 % VRAM experts (#10138). Turn it on by default only if it is faster here.
 - **Testable without the full model:** the rollback and acceptance logic on the tiny model with an MTP layer
   (llama.cpp #35025 checked partial rollback against a direct decode the same way: max logit difference 4.8e-6).
+
+**M5 results** (2026-12-19, commit `a4daec960`):
+- *Tiny model with an MTP layer* (`nc_tiny_model.py --mtp 3 --mtp-identity`, `strata-nano/tiny-mtp`; drafts accepted
+  8–12 %): greedy is identical with MTP off and at depths 1–3 for 64 tokens. Over 512 tokens the sequences part at
+  near-ties: the first split (prompt `1,1500`, step 25) has a reference gap of 0.0046 in log-prob, and MTP on picks
+  the reference's argmax there. `tools/nc_mtp_forced.py` teacher-forces the fp32 reference along each engine
+  sequence. Steps where the engine's token is not the reference's argmax have gaps of at most 0.129 (MTP off),
+  0.098 (MTP on) over 3 prompts x 512 tokens. MTP on is as close to the reference as MTP off, so the rollback
+  shows no error. The small-gap misses come from the decode path's BF16 state over 512 steps, with or without MTP.
+- *Speed on real prompts* (C1, MTP layer from the official checkpoint `--mtp-dir`, greedy 256 tokens, `--promote 3`):
+
+  | prompt | off | depth 1 | depth 2 | depth 3 | adaptive, depth 2 | adaptive, depth 3 |
+  |---|---:|---:|---:|---:|---:|---:|
+  | story | 56.0 | 59.0 (58 % acc.) | 52.5 | 52.9 | 54.8 | 56.7 |
+  | code | 57.5 | 71.2 (98 %) | 77.8 | 73.3 | 69.9 | 66.4 |
+  | toolcall (60 tokens) | 51.4 | 54.6 | 52.7 | 54.0 | 53.9 | 52.3 |
+  | long (2,600-token prompt) | 55.1 | 62.3 | 63.3 | 62.6 | 63.7 | 61.2 |
+
+  Depth 1 is the only setting that is faster than MTP off on every prompt (+5 % to +24 %). Depth 2 is best for code
+  but slower than off on prose. So the proposed default is MTP on at depth 1.
 
 ### Later (not in this plan)
 
