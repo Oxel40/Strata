@@ -2551,7 +2551,7 @@ struct NcEngine::Impl {
     static void nc_step_prof_add(int what, std::chrono::steady_clock::time_point t0, int T) {
         static const bool on = std::getenv("NC_STEP_PROF") != nullptr;
         if (!on) return;
-        static double acc[2] = {0, 0};
+        static double acc[3] = {0, 0, 0};
         static long n = 0, rows = 0;
         static auto w0 = std::chrono::steady_clock::now();
         const auto now = std::chrono::steady_clock::now();
@@ -2559,9 +2559,10 @@ struct NcEngine::Impl {
         if (what == 0) { ++n; rows += T; }
         if (n >= 4000) {
             const double wall = std::chrono::duration<double, std::milli>(now - w0).count();
-            std::fprintf(stderr, "[nc-step-prof] %ld MoE layers (%.2f rows avg): wall %.0f ms, router wait %.0f ms, CPU expert wait %.0f ms\n",
-                         n, (double)rows / (double)n, wall, acc[0], acc[1]);
-            acc[0] = acc[1] = 0; n = 0; rows = 0; w0 = now;
+            std::fprintf(stderr, "[nc-step-prof] %ld MoE layers (%.2f rows avg): wall %.0f ms, router wait %.0f ms, "
+                         "plan + launch %.0f ms, CPU expert wait %.0f ms\n",
+                         n, (double)rows / (double)n, wall, acc[0], acc[2], acc[1]);
+            acc[0] = acc[1] = acc[2] = 0; n = 0; rows = 0; w0 = now;
         }
     }
 
@@ -2575,6 +2576,7 @@ struct NcEngine::Impl {
         const auto sp_t0 = std::chrono::steady_clock::now();
         cudaEventSynchronize(g.ev_router);
         if (T <= 6) nc_step_prof_add(0, sp_t0, T);
+        const auto sp_t1 = std::chrono::steady_clock::now();
 
         plan.cpu_groups.clear();
         plan.promote_candidates.clear();
@@ -3133,6 +3135,7 @@ struct NcEngine::Impl {
                 plan.cpu_async_started = true;
             }
         }
+        if (T <= 6) nc_step_prof_add(2, sp_t1, T);
     }
 
     // Phase 3: run GPU routed experts, merge CPU cold experts, latent RMSNorm -> up_proj, async LRU promotion

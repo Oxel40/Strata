@@ -786,3 +786,26 @@ so the scale can be recomputed from the BF16 weights.
     (the path before them: 0.00237) nor by Q8_0 rounding (an fp32 prefill GEMM: 0.00251). One run varies by about
     +-0.0002: the engine on the official safetensors scores 0.00187-0.00197 (floor 0.00192), on the BF16 GGUF
     0.00201-0.00231.
+20. Speed goal "at least as good as QFN" (2026-12-19, commits `e90a373c6` .. `0cb3e4bba`). Speed cells over HTTP,
+    MXQ8, MTP depth 2, `--chunk 4096`, RX 7800 XT / 7700X / 64 GB, factory paused; prompt tok/s / decode tok/s at
+    T 0 and T 1:
+
+    | cell | Nano T 0 | Nano T 1 | QFN T 0 | QFN T 1 |
+    |---|---|---|---|---|
+    | short | 226 / 70.2 | 226 / 60.6 | 160 / 60.8 | 163 / 56.4 |
+    | 4K | 1,814 / 64.6 | 1,812 / 56.3 | 1,048 / 56.5 | 1,045 / 55.6 |
+    | 32K | 1,706 / 60.4 | 1,684 / 59.0 | 1,487 / 60.6 | 1,632 / 54.9 |
+
+    Every cell reaches QFN except **32K T 0 decode**: 60.4 in that run, but 57.5-59.4 in the repeats (3 runs: 57.5,
+    57.6, 59.4). The MTP step at 32K takes the same time as at 4K (about 34 ms); the difference is MTP acceptance on
+    that prompt (46-54 % vs 52-57 % at 4K). The decode step is bound by the cold experts on the CPU (RAM bandwidth):
+    the host waits about 0.3 ms per MoE layer for the CPU, about as long as for the GPU, and a shorter GPU path (the
+    multi-row DSA top-k) did not change the step rate. Next levers: more VRAM slots (the chunk-4096 scratch is about
+    300 KB per token), fewer launches per step, a faster CPU expert kernel. MTP depth 3 (4K 62.0, 32K 56.7), chunk
+    3072 (4K prefill 1,639, 32K decode 57.3) and 8 or 15 CPU threads (15: 22.6 MTP steps/s vs 30.3 at 13) were no better.
+    What changed: padded prefill GEMMs on HIP (hipBLASLt runs K % 256 == 0 at a third of the speed), 2-launch GDP
+    projections, the GDP WY scan kernel, WMMA DSA indexer scores, MXFP4 expert launches in pieces (smaller MoE scratch,
+    so chunk 4096 fits), cold-expert streaming from 32-token chunks and in decode, the CPU/stream split retuned, the
+    sampled MTP verify with GPU candidates (min_p or top_k). Numerics: per-tap forced-routing checks pass on the long
+    prompt (`dumps/q9`, `dumps/q10`); rule-5 aggregate runs at 0.00229-0.00305 mean KL (floor 0.00185), the spread
+    coming from the toolcall prompt, as in decision 19.
