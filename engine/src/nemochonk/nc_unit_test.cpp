@@ -817,6 +817,73 @@ static bool test_mxfp4_grouped_wide_parity() {
     return ok;
 }
 
+// NC_BENCH_WMMA=1: the matrix-core grouped MXFP4 experts on a prefill-shaped load (2,048 tokens x 10 of 512 experts).
+static void bench_mxfp4_grouped_wide() {
+    if (!std::getenv("NC_BENCH_WMMA") || !nc_mxfp4_grouped_wide(768, 4096)) return;
+    const int L = 768, I = 4096, T = 2048, E = 512, TOPK = 10;
+    std::mt19937 rng(11);
+    std::uniform_int_distribution<int> byte(0, 255), ex(118, 128), pick(0, E - 1);
+    std::vector<uint8_t> p1((size_t)I * L / 2), s1((size_t)I * L / 32), p2((size_t)L * I / 2), s2((size_t)L * I / 32);
+    for (auto& v : p1) v = (uint8_t)byte(rng);
+    for (auto& v : p2) v = (uint8_t)byte(rng);
+    for (auto& v : s1) v = (uint8_t)ex(rng);
+    for (auto& v : s2) v = (uint8_t)ex(rng);
+    const size_t eb = p1.size() + s1.size() + p2.size() + s2.size();
+    uint8_t* d_w = nullptr;
+    cudaMalloc(&d_w, eb * E);
+    for (int e = 0; e < E; ++e) {
+        uint8_t* b = d_w + eb * e;
+        cudaMemcpy(b, p1.data(), p1.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(b + p1.size(), s1.data(), s1.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(b + p1.size() + s1.size(), p2.data(), p2.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(b + p1.size() + s1.size() + p2.size(), s2.data(), s2.size(), cudaMemcpyHostToDevice);
+    }
+    std::vector<std::vector<int>> per(E);
+    for (int t = 0; t < T; ++t) {
+        std::vector<int> ch;
+        while ((int)ch.size() < TOPK) { const int e = pick(rng); if (std::find(ch.begin(), ch.end(), e) == ch.end()) ch.push_back(e); }
+        for (int e : ch) per[(size_t)e].push_back(t);
+    }
+    std::vector<int32_t> tok; std::vector<float> wt; std::vector<GpuExpertGroup> grp;
+    for (int e = 0; e < E; ++e) {
+        uint8_t* b = d_w + eb * e;
+        for (size_t i = 0; i < per[(size_t)e].size(); i += 64) {
+            const int c = (int)std::min<size_t>(64, per[(size_t)e].size() - i);
+            grp.push_back(GpuExpertGroup{b, b + p1.size(), b + p1.size() + s1.size(), b + p1.size() + s1.size() + p2.size(),
+                                         (int32_t)tok.size(), c});
+            for (int j = 0; j < c; ++j) { tok.push_back(per[(size_t)e][i + j]); wt.push_back(0.1f); }
+        }
+    }
+    const int n_tasks = (int)tok.size(), n_groups = (int)grp.size();
+    __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+    float *d_acc = nullptr, *d_wt = nullptr;
+    int32_t* d_tok = nullptr;
+    GpuExpertGroup* d_grp = nullptr;
+    cudaMalloc(&d_lat, (size_t)T * L * 2); cudaMemset(d_lat, 0x3c, (size_t)T * L * 2);
+    cudaMalloc(&d_inter, (size_t)n_tasks * I * 2);
+    cudaMalloc(&d_acc, (size_t)T * L * 4);
+    cudaMalloc(&d_tok, (size_t)n_tasks * 4); cudaMalloc(&d_wt, (size_t)n_tasks * 4);
+    cudaMalloc(&d_grp, (size_t)n_groups * sizeof(GpuExpertGroup));
+    cudaMemcpy(d_tok, tok.data(), (size_t)n_tasks * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wt, wt.data(), (size_t)n_tasks * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_grp, grp.data(), (size_t)n_groups * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    for (int w = 0; w < 2; ++w)
+        nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, n_groups, d_tok, d_wt, d_inter, d_acc, L, I, 16.0f, nullptr, false, true);
+    const int reps = 10;
+    cudaEventRecord(e0);
+    for (int r = 0; r < reps; ++r)
+        nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, n_groups, d_tok, d_wt, d_inter, d_acc, L, I, 16.0f, nullptr, false, true);
+    cudaEventRecord(e1);
+    cudaEventSynchronize(e1);
+    float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
+    const double flop = 2.0 * 2.0 * (double)n_tasks * L * I;
+    std::printf("[BENCH] matrix-core grouped MXFP4, %d tasks in %d groups: %.3f ms per layer (%.1f TFLOP/s)\n",
+                n_tasks, n_groups, ms / reps, flop / (ms / reps * 1e9));
+    cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc); cudaFree(d_tok); cudaFree(d_wt); cudaFree(d_grp); cudaFree(d_w);
+}
+
 // NC_BENCH_CPU=1: time the CPU expert pool on decode-shaped work (n Q3_K experts x 1 token, Nano shape).
 static void bench_cpu_kquant_decode() {
     if (!std::getenv("NC_BENCH_CPU")) return;
@@ -2906,6 +2973,11 @@ static bool test_mqa_tiled_tc_parity() {
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (std::getenv("NC_BENCH_ONLY")) {           // only the NC_BENCH_* timings, no tests
+        bench_cpu_kquant_decode();
+        bench_mxfp4_grouped_wide();
+        return 0;
+    }
     bool ok = true;
     ok &= test_auto_cpu_threads();
     ok &= test_f32_to_bf16_cpu();
@@ -2939,6 +3011,7 @@ int main() {
     ok &= test_mtp_spec_sampling_single_step();
     ok &= test_mtp_spec_sampling_chain();
     bench_cpu_kquant_decode();
+    bench_mxfp4_grouped_wide();
     ok &= test_sampling_dist_prefix_sort();
     ok &= test_kquant_grouped_wide_parity();
     ok &= test_mxfp4_grouped_wide_parity();
