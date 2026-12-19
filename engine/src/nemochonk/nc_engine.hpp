@@ -52,7 +52,9 @@ struct NcEngineOpts {
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     int mtp_depth_sample = 1;           // --mtp-depth-sample: depth cap when sampling (temperature > 0); 0 = mtp_depth.
-    int mtp_draft_vocab = 0;            // --mtp-draft-vocab: MTP drafts take the argmax over the first N token ids; 0 = all.
+    int mtp_draft_vocab = 0;            // --mtp-draft-vocab N: MTP drafts read a gathered head of at most N rows (seed + the
+                                        // tokens seen in prompts and output); 0 = the full output matrix.
+    std::string mtp_draft_ids;          // --mtp-draft-ids FILE: the seed, token ids most frequent first (up to N/2)
                                         // Fewer drafts are accepted when sampling: on C1/MXQ8 at T 1, depth 1 beats 2 by ~12 %.
     bool mtp_adaptive = true;           // --mtp-adaptive 0|1: dynamically adapt draft depth to acceptance EMA
     bool mtp_sample = true;             // also draft for temperature > 0 (exact speculative sampling, step_mtp_sample)

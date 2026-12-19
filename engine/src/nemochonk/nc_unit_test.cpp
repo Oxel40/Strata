@@ -92,19 +92,23 @@ static bool test_mxfp4_cpu_gpu_parity() {
     std::vector<float> gpu_out(L);
     cudaMemcpy(gpu_out.data(), d_out, L * 4, cudaMemcpyDeviceToHost);
 
-    double dot = 0, na = 0, nb = 0, max_diff = 0;
+    double dot = 0, na = 0, nb = 0, max_diff = 0, nd2 = 0, max_ref = 0;
     for (int i = 0; i < L; ++i) {
         double a = cpu_out[i], b = gpu_out[i];
-        dot += a * b; na += a * a; nb += b * b;
+        dot += a * b; na += a * a; nb += b * b; nd2 += (a - b) * (a - b);
         max_diff = std::max(max_diff, std::abs(a - b));
+        max_ref = std::max(max_ref, std::abs(b));
     }
     double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
-    std::printf("[PASS/CHECK] MXFP4 CPU(AVX2) vs GPU(CUDA): cos=%.7f max_abs=%.6f\n", cos_sim, max_diff);
+    std::printf("[PASS/CHECK] MXFP4 CPU(%s) vs GPU(CUDA): cos=%.7f rel L2 %.2e max_abs=%.6f (max |out| %.1f)\n",
+                active_mxfp4_cpu_isa(), cos_sim, std::sqrt(nd2 / (nb + 1e-30)), max_diff, max_ref);
 
     cudaFree(d_x); cudaFree(d_inter); cudaFree(d_w1p); cudaFree(d_w1s); cudaFree(d_w2p); cudaFree(d_w2s);
     cudaFree(d_p1); cudaFree(d_ps1); cudaFree(d_p2); cudaFree(d_ps2);
     cudaFree(d_tok); cudaFree(d_wt); cudaFree(d_out);
-    return cos_sim > 0.99999;
+    // the AVX-512 int16 path quantizes the activations per 32-block (measured rel L2 2.5e-4 on this squared-ReLU
+    // intermediate, against about 1e-3 for the GPU's own BF16 rounding of it); the fp32 paths are near 1e-7
+    return cos_sim > 0.99999 && std::sqrt(nd2 / (nb + 1e-30)) < 1e-3;
 }
 
 static bool test_gdp_recurrence_parity() {

@@ -809,3 +809,20 @@ so the scale can be recomputed from the BF16 weights.
     sampled MTP verify with GPU candidates (min_p or top_k). Numerics: per-tap forced-routing checks pass on the long
     prompt (`dumps/q9`, `dumps/q10`); rule-5 aggregate runs at 0.00229-0.00305 mean KL (floor 0.00185), the spread
     coming from the toolcall prompt, as in decision 19.
+    Later the same day: an AVX-512 VNNI CPU expert kernel (int16 activations per 32-block; the CPU experts of a
+    3-expert x 3-token step 290 -> 204 us) and a gathered MTP draft head (32,768 rows: frequency-ranked seed plus the
+    context's tokens; about 6 % more MTP steps/s, 1 VRAM slot per MoE layer). Speed cells, 3 reps each:
+
+    | cell | Nano T 0 | Nano T 1 | QFN T 0 | QFN T 1 |
+    |---|---|---|---|---|
+    | short | 246 / 78.4 | 247 / 64.7 | 160 / 60.8 | 163 / 56.4 |
+    | 4K | 1,810 / 70.2 | 1,812 / 62.5 | 1,048 / 56.5 | 1,045 / 55.6 |
+    | 32K | 1,716 / 63.0 | 1,720 / 62.7 | 1,487 / 60.6 | 1,632 / 54.9 |
+
+    **Every cell now reaches QFN** (median of 3; 32K T 0 runs 63.0, 59.1, 63.5). Numerics of the int16 kernel: long
+    prompt per tap with forced routing ALL GATES PASS (`dumps/q12`, logits KL 2.41e-4, gate 2.66e-4); rule-5 aggregate
+    (`dumps/q11`) mean KL 0.00234 / 0.00304, p99 0.0178 / 0.0183, top-1 98.60 / 98.38 %, long segment 0.00125 /
+    0.00124 (floor 0.00133); the fp32 kernel in the same session 0.00269 / 0.0185 / 98.46 %, the band of decision 19.
+    Decode trace (rocprofv3, 512-token prompt): the GPU is busy 66 % of a step; about 1,090 launches per step leave
+    16 % in sub-20 us gaps, and host waits (router, CPU experts) another 17 %. Fewer launches (fusion, graphs) are
+    the next lever.

@@ -105,6 +105,7 @@ if(_nc_is_x86)
   # Isolate AVX2+FMA+F16C strictly to runtime-dispatched x86 TUs (never compile baseline TUs or sk_codecs.cpp unconditionally with AVX2)
   list(APPEND _nc_core_srcs
     nc_cpu_mxfp4_avx2.cpp
+    nc_cpu_mxfp4_avx512.cpp
     nc_sk_dispatch.cpp
     ${_engine_root}/src/quant/sk_codecs_base.cpp
     ${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp
@@ -144,9 +145,12 @@ if(_nc_is_x86)
   target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 STRATA_SK_X86_TIERS=1)
   if(MSVC)
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(nc_cpu_mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
+    set_source_files_properties(nc_cpu_mxfp4_avx512.cpp PROPERTIES
+                                COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-mavx512f;-mavx512bw;-mavx512vl;-mavx512vnni")
     set_source_files_properties(${_engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES
                                 COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
     set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES

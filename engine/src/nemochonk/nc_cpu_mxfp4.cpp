@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(__linux__)
@@ -62,7 +63,32 @@ bool nc_cpu_has_avx2() noexcept {
 #endif
 }
 
+bool nc_cpu_has_avx512_vnni() noexcept {
+#if defined(NC_HAVE_AVX2_TU)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    if (!nc_cpu_has_avx2()) return false;
+    int regs[4] = {0, 0, 0, 0};
+    if ((_xgetbv(0) & 0xE6ULL) != 0xE6ULL) return false;   // xmm, ymm, opmask, zmm state
+    __cpuidex(regs, 7, 0);
+    const bool f = (regs[1] & (1 << 16)) != 0, bw = (regs[1] & (1 << 30)) != 0, vl = (regs[1] & (1u << 31)) != 0;
+    const bool vnni = (regs[2] & (1 << 11)) != 0;
+    return f && bw && vl && vnni;
+#elif defined(__GNUC__) || defined(__clang__)
+    return nc_cpu_has_avx2() && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni");
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
 const char* active_mxfp4_cpu_isa() noexcept {
+    if (nc_cpu_has_avx512_vnni()) {
+        const char* e = std::getenv("NC_CPU_Q16");
+        if (!(e && e[0] == '0')) return "avx512-vnni-q16";
+    }
     if (nc_cpu_has_avx2()) return "avx2-fma";
 #if defined(__aarch64__) || defined(_M_ARM64)
     return "neon";
@@ -902,6 +928,12 @@ int nc_auto_cpu_threads() {
 
 CpuMxfp4Pool::CpuMxfp4Pool(int num_threads) {
     use_avx2_ = nc_cpu_has_avx2();
+#if defined(NC_HAVE_AVX2_TU)
+    {
+        const char* e = std::getenv("NC_CPU_Q16");
+        use_q16_ = nc_cpu_has_avx512_vnni() && !(e && e[0] == '0');
+    }
+#endif
     if (num_threads <= 0) {
         num_threads_ = nc_auto_cpu_threads();
     } else {
@@ -1081,7 +1113,27 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             const int cnt = grp.count;
             const int ioff = grp_inter_off_[g_i];
 
-            if (grp.fmt == ExpertFmt::MXFP4) {
+            if (grp.fmt == ExpertFmt::MXFP4 && cur_q16_) {
+#if defined(NC_HAVE_AVX2_TU)
+                const int16_t* xq[8];
+                const float* xs[8];
+                for (int m = 0; m < cnt; ++m) {
+                    xq[m] = lat_q16_.data() + static_cast<size_t>(grp.token_idx[m]) * H;
+                    xs[m] = lat_qs_.data() + static_cast<size_t>(grp.token_idx[m]) * (H >> 5);
+                }
+                float tile[8 * TILE];
+                nc_mxfp4_rows_q16_avx512_impl(grp.w1_packed + static_cast<size_t>(r0) * w1_pstride, w1_pstride,
+                                              grp.w1_scale + static_cast<size_t>(r0) * w1_sstride, w1_sstride,
+                                              r1 - r0, xq, xs, cnt, H, tile, TILE);
+                for (int m = 0; m < cnt; ++m) {
+                    float* dst = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
+                    for (int r = r0; r < r1; ++r) dst[r] = clamped_relu2_scalar(tile[m * TILE + (r - r0)], cur_clamp_);
+                    // phase 1's input: this tile's 64 columns are whole 32-blocks
+                    nc_q16_prep_avx512_impl(dst + r0, r1 - r0, inter_q16_.data() + static_cast<size_t>(ioff + m) * I + r0,
+                                            inter_qs_.data() + static_cast<size_t>(ioff + m) * (I >> 5) + (r0 >> 5));
+                }
+#endif
+            } else if (grp.fmt == ExpertFmt::MXFP4) {
                 if (cnt == 1) {
                     const float* x = cur_latent_all_ + static_cast<size_t>(grp.token_idx[0]) * H;
                     float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
@@ -1175,6 +1227,15 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                 inter_buf_.data() + static_cast<size_t>(idx) * I,
                 kq_inter_q8_.data() + static_cast<size_t>(idx) * kq_per_I, I);
         }
+    } else if (p == 4) {
+#if defined(NC_HAVE_AVX2_TU)
+        while (true) {
+            const int t = next_work_.fetch_add(1, std::memory_order_relaxed);
+            if (t >= cur_n_tokens_) break;
+            nc_q16_prep_avx512_impl(cur_latent_all_ + static_cast<size_t>(t) * H, H, lat_q16_.data() + static_cast<size_t>(t) * H,
+                                    lat_qs_.data() + static_cast<size_t>(t) * (H >> 5));
+        }
+#endif
     } else if (p == 3) {
         const size_t out_elems = static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
         const size_t span = (out_elems + static_cast<size_t>(num_threads_) - 1) / static_cast<size_t>(num_threads_);
@@ -1209,7 +1270,25 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             const int cnt = grp.count;
             const int ioff = grp_inter_off_[g_i];
 
-            if (grp.fmt == ExpertFmt::MXFP4) {
+            if (grp.fmt == ExpertFmt::MXFP4 && cur_q16_) {
+#if defined(NC_HAVE_AVX2_TU)
+                const int16_t* xq[8];
+                const float* xs[8];
+                for (int m = 0; m < cnt; ++m) {
+                    xq[m] = inter_q16_.data() + static_cast<size_t>(ioff + m) * I;
+                    xs[m] = inter_qs_.data() + static_cast<size_t>(ioff + m) * (I >> 5);
+                }
+                float tile[8 * TILE];
+                nc_mxfp4_rows_q16_avx512_impl(grp.w2_packed + static_cast<size_t>(r0) * w2_pstride, w2_pstride,
+                                              grp.w2_scale + static_cast<size_t>(r0) * w2_sstride, w2_sstride,
+                                              r1 - r0, xq, xs, cnt, I, tile, TILE);
+                for (int m = 0; m < cnt; ++m) {
+                    float* dst = my_out + static_cast<size_t>(grp.token_idx[m]) * H;
+                    const float wt = grp.weight[m];
+                    for (int r = r0; r < r1; ++r) dst[r] += tile[m * TILE + (r - r0)] * wt;
+                }
+#endif
+            } else if (grp.fmt == ExpertFmt::MXFP4) {
                 if (cnt == 1) {
                     const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
                     float* dst = my_out + static_cast<size_t>(grp.token_idx[0]) * H;
@@ -1318,13 +1397,17 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     int total_toks = 0;
     has_sk_groups_ = false;
     has_kq_groups_ = false;
+    bool has_mx_groups = false;
     for (int g = 0; g < n_groups; ++g) {
         grp_inter_off_[static_cast<size_t>(g)] = total_toks;
         total_toks += groups[g].count;
         if (groups[g].fmt == ExpertFmt::KQUANT) has_kq_groups_ = true;
-        else if (groups[g].fmt != ExpertFmt::MXFP4) has_sk_groups_ = true;
+        else if (groups[g].fmt == ExpertFmt::MXFP4) has_mx_groups = true;
+        else has_sk_groups_ = true;
     }
     cur_total_group_toks_ = total_toks;
+    // the int16 path needs whole 32-blocks in every phase-0 tile (64 columns) and phase-1 row
+    const bool q16 = use_q16_ && has_mx_groups && (latent_dim % 32) == 0 && (inter_dim % 64) == 0;
 
     if (has_sk_groups_) {
         const size_t q8_per_H = static_cast<size_t>(latent_dim >> 6);
@@ -1349,6 +1432,11 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
 
     const size_t need_inter = static_cast<size_t>(total_toks) * static_cast<size_t>(inter_dim);
     if (inter_buf_.size() < need_inter) inter_buf_.resize(need_inter);
+    if (q16) {
+        const size_t nl = static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
+        if (lat_q16_.size() < nl) { lat_q16_.resize(nl); lat_qs_.resize(nl / 32); }
+        if (inter_q16_.size() < need_inter) { inter_q16_.resize(need_inter); inter_qs_.resize(need_inter / 32); }
+    }
     const size_t need_tls = static_cast<size_t>(num_threads_) * static_cast<size_t>(n_tokens) * static_cast<size_t>(latent_dim);
     if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
 
@@ -1369,6 +1457,19 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         }
     };
 
+    cur_q16_ = q16;
+    if (q16) {
+        if (n_tokens >= 64 && num_threads_ > 1) {
+            run_phase(4);
+        } else {
+#if defined(NC_HAVE_AVX2_TU)
+            for (int t = 0; t < n_tokens; ++t)
+                nc_q16_prep_avx512_impl(latent_in_all + static_cast<size_t>(t) * latent_dim, latent_dim,
+                                        lat_q16_.data() + static_cast<size_t>(t) * latent_dim,
+                                        lat_qs_.data() + static_cast<size_t>(t) * (latent_dim >> 5));
+#endif
+        }
+    }
     run_phase(0);
     if (has_kq_groups_) {
         if (total_toks >= 4 && num_threads_ > 1) {

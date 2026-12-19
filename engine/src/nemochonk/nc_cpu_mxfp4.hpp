@@ -56,6 +56,8 @@ struct CpuExpertTask {
 // Active CPU ISA name ("avx2-fma", "neon", or "scalar")
 const char* active_mxfp4_cpu_isa() noexcept;
 bool nc_cpu_has_avx2() noexcept;
+// AVX-512 F, BW, VL and VNNI with OS support for the zmm state (Zen 4, Ice Lake and later)
+bool nc_cpu_has_avx512_vnni() noexcept;
 
 // Logical CPUs this process may run on: its affinity mask on Linux (a container cpuset, taskset, numactl),
 // std::thread::hardware_concurrency() elsewhere. Always >= 1.
@@ -104,6 +106,10 @@ private:
 
     int num_threads_ = 1;
     bool use_avx2_ = false;
+    bool use_q16_ = false;              // AVX-512 VNNI int16-activation MXFP4 rows (NC_CPU_Q16=0: the fp32 AVX2 kernels)
+    bool cur_q16_ = false;              // this run_groups call uses them (set before its phases start)
+    std::vector<int16_t> lat_q16_, inter_q16_;
+    std::vector<float> lat_qs_, inter_qs_;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<uint64_t> epoch_{0};
@@ -157,6 +163,13 @@ float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
 
 // Internal AVX2+FMA hooks (compiled in nc_cpu_mxfp4_avx2.cpp, called only when nc_cpu_has_avx2())
 #if defined(NC_HAVE_AVX2_TU)
+// AVX-512 VNNI MXFP4 rows against int16 block-quantized activations (nc_cpu_mxfp4_avx512.cpp, called only when
+// nc_cpu_has_avx512_vnni()). prep: K floats -> K int16 ([16 even][16 odd] per 32-block) + K/32 scales.
+// rows: out[t * ots + r] = row r . x_t for r < nrows, t < cnt.
+void nc_q16_prep_avx512_impl(const float* x, int K, int16_t* q, float* s) noexcept;
+void nc_mxfp4_rows_q16_avx512_impl(const uint8_t* packed, size_t pstride, const uint8_t* scale, size_t sstride,
+                                   int nrows, const int16_t* const* xq, const float* const* xs, int cnt, int K,
+                                   float* out, size_t ots) noexcept;
 float nc_mxfp4_dot_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                  const float* x, int K) noexcept;
 void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_stride,

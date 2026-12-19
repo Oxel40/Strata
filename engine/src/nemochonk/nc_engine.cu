@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <functional>
 #include <numeric>
 #include <random>
@@ -417,6 +418,13 @@ struct GpuCtx {
     float*         d_readout_logit = nullptr;
     __nv_bfloat16* d_final_norm_w = nullptr;
     NcLinearWeight output_w;
+    // MTP draft head (--mtp-draft-vocab N): up to N rows of output_w gathered into draft_w, row r is token
+    // draft_row_tok[r]. Rows [0, draft_seed_n) are the seed (--mtp-draft-ids, most frequent first); every token of a
+    // prompt or a step is added after them, and the tail is reset to the seed when it is full.
+    NcLinearWeight draft_w;
+    int draft_cap = 0, draft_n = 0, draft_seed_n = 0;
+    size_t draft_rb = 0, draft_sb = 0;          // bytes per row of raw/bf16 data and of e8m0 scales (FP8_B32)
+    std::vector<int> draft_row_tok, draft_tok_row;
     __nv_bfloat16* d_final_h = nullptr;
     __nv_bfloat16* d_saved_last_h = nullptr;
     __nv_bfloat16* d_mtp_concat = nullptr;
@@ -2546,6 +2554,80 @@ struct NcEngine::Impl {
         cudaEventRecord(g.stream_ready_ev[part], g.copy_stream);
     }
 
+    // --mtp-draft-vocab N: allocate the gathered draft head and fill its seed: the ids of --mtp-draft-ids (most frequent
+    // first; whitespace or comma separated) up to N/2, else the first N/2 ids.
+    bool draft_setup(GpuCtx& gl, int vocab, const NcEngineOpts& o, std::string& err) {
+        const NcLinearWeight& W = gl.output_w;
+        gl.draft_w = W;
+        gl.draft_cap = std::min(o.mtp_draft_vocab, vocab);
+        if (W.qtype == NcQuantType::BF16) {
+            gl.draft_rb = (size_t)W.K * 2;
+            if (!(gl.draft_w.bf16 = gl.dev_alloc<__nv_bfloat16>((size_t)gl.draft_cap * W.K, err))) return false;
+        } else {
+            gl.draft_rb = (W.qtype == NcQuantType::FP8_B32) ? (size_t)W.K : nc_qtype_row_bytes(W.qtype, W.K);
+            if (!(gl.draft_w.raw = gl.dev_alloc<uint8_t>((size_t)gl.draft_cap * gl.draft_rb, err))) return false;
+            if (W.qtype == NcQuantType::FP8_B32) {
+                gl.draft_sb = (size_t)W.K / 32;
+                if (!(gl.draft_w.e8m0 = gl.dev_alloc<uint8_t>((size_t)gl.draft_cap * gl.draft_sb, err))) return false;
+            }
+        }
+        gl.draft_tok_row.assign((size_t)vocab, -1);
+        gl.draft_row_tok.clear();
+        std::vector<int> seed;
+        const int seed_max = gl.draft_cap / 2;
+        if (!o.mtp_draft_ids.empty()) {
+            std::ifstream f(o.mtp_draft_ids);
+            if (!f) { err = "--mtp-draft-ids: cannot read " + o.mtp_draft_ids; return false; }
+            std::string tok;
+            while ((int)seed.size() < seed_max && f >> tok) {
+                for (char& c : tok) if (c == ',') c = ' ';
+                std::istringstream ts(tok);
+                long v;
+                while ((int)seed.size() < seed_max && ts >> v)
+                    if (v >= 0 && v < vocab) seed.push_back((int)v);
+            }
+        } else {
+            for (int i = 0; i < seed_max; ++i) seed.push_back(i);
+        }
+        gl.draft_n = 0;
+        draft_add(gl, seed.data(), (int)seed.size());
+        gl.draft_seed_n = gl.draft_n;
+        cudaStreamSynchronize(gl.stream);
+        std::fprintf(stderr, "[nc] MTP draft head: %d rows (%d seed%s), %.1f MiB\n", gl.draft_cap, gl.draft_seed_n,
+                     o.mtp_draft_ids.empty() ? ", the first ids" : " from --mtp-draft-ids",
+                     (double)gl.draft_cap * (double)(gl.draft_rb + gl.draft_sb) / 1048576.0);
+        return true;
+    }
+
+    // Add tokens to the draft head (rows copied on gl.stream, before any draft that reads them). When it is full, the
+    // rows after the seed are dropped first.
+    void draft_add(GpuCtx& gl, const int* ids, int n) {
+        const NcLinearWeight& W = gl.output_w;
+        for (int i = 0; i < n; ++i) {
+            const int t = ids[i];
+            if (t < 0 || t >= (int)gl.draft_tok_row.size() || gl.draft_tok_row[(size_t)t] >= 0) continue;
+            if (gl.draft_n >= gl.draft_cap) {
+                for (int r = gl.draft_seed_n; r < gl.draft_n; ++r) gl.draft_tok_row[(size_t)gl.draft_row_tok[(size_t)r]] = -1;
+                gl.draft_row_tok.resize((size_t)gl.draft_seed_n);
+                gl.draft_n = gl.draft_seed_n;
+                if (gl.draft_n >= gl.draft_cap) return;
+            }
+            const int r = gl.draft_n++;
+            gl.draft_tok_row[(size_t)t] = r;
+            gl.draft_row_tok.push_back(t);
+            if (W.qtype == NcQuantType::BF16) {
+                cudaMemcpyAsync(gl.draft_w.bf16 + (size_t)r * W.K, W.bf16 + (size_t)t * W.K, gl.draft_rb,
+                                cudaMemcpyDeviceToDevice, gl.stream);
+            } else {
+                cudaMemcpyAsync(gl.draft_w.raw + (size_t)r * gl.draft_rb, W.raw + (size_t)t * gl.draft_rb, gl.draft_rb,
+                                cudaMemcpyDeviceToDevice, gl.stream);
+                if (gl.draft_sb)
+                    cudaMemcpyAsync(gl.draft_w.e8m0 + (size_t)r * gl.draft_sb, W.e8m0 + (size_t)t * gl.draft_sb, gl.draft_sb,
+                                    cudaMemcpyDeviceToDevice, gl.stream);
+            }
+        }
+    }
+
     // NC_STEP_PROF=1: host time blocked in decode-sized MoE layers (T <= 6), printed every 4,000 layers: waiting for the
     // router ids (the GPU is behind) and waiting for the CPU experts (the CPU is behind), against the wall time.
     static void nc_step_prof_add(int what, std::chrono::steady_clock::time_point t0, int T) {
@@ -4013,6 +4095,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_final_h      = gl.dev_alloc<__nv_bfloat16>((size_t)Tmax * H, err))) return false;
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
         if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * cfg_.vocab_size, err))) return false;
+        if (opts_.load_mtp && opts_.mtp_draft_vocab > 0 && opts_.mtp_draft_vocab < cfg_.vocab_size &&
+            !impl_->draft_setup(gl, cfg_.vocab_size, opts_, err)) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
         if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
@@ -4807,6 +4891,13 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         err = "forward_input_impl: both token_ids and emb_bf16 are null";
         return false;
     }
+    if (token_ids) {
+        auto& gd = impl_->gpus.back();
+        if (gd.draft_cap > 0) {
+            NC_CUDA_CHECK(cudaSetDevice(gd.dev_id));
+            impl_->draft_add(gd, token_ids, T);
+        }
+    }
     if (cur_pos_ + T > opts_.max_ctx) {
         err = "context overflow: pos=" + std::to_string(cur_pos_) + " + T=" + std::to_string(T) +
               " > max_ctx=" + std::to_string(opts_.max_ctx);
@@ -5144,10 +5235,12 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         __nv_bfloat16* cur_h = gl.d_saved_last_h;
 
         // A draft only has to be a likely token: the verify below keeps the output exact for any deterministic draft.
-        // With --mtp-draft-vocab N the draft head reads only the first N rows of the output matrix (the tokenizer's
-        // most frequent ids; every weight format stores whole rows), so a draft costs far less than the full head.
-        NcLinearWeight draft_head = gl.output_w;
-        if (opts_.mtp_draft_vocab > 0 && opts_.mtp_draft_vocab < draft_head.N) draft_head.N = opts_.mtp_draft_vocab;
+        // With --mtp-draft-vocab N the draft head reads at most N gathered rows of the output matrix (frequent tokens
+        // plus every token of the context, see draft_setup), so a draft costs a fraction of the full head.
+        const bool small_head = gl.draft_cap > 0;
+        if (small_head) impl_->draft_add(gl, &last_token, 1);
+        NcLinearWeight draft_head = small_head ? gl.draft_w : gl.output_w;
+        if (small_head) draft_head.N = gl.draft_n;
         for (int d = 0; d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
@@ -5158,6 +5251,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             int pred = 0;
             cudaMemcpyAsync(&pred, gl.d_argmax_id, sizeof(int32_t), cudaMemcpyDeviceToHost, gl.stream);
             cudaStreamSynchronize(gl.stream);
+            if (small_head) pred = gl.draft_row_tok[(size_t)std::clamp(pred, 0, gl.draft_n - 1)];
             draft_ids.push_back(pred);
             cur_tok = pred;
         }
