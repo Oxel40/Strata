@@ -2563,7 +2563,8 @@ static bool test_sampling_dist_from_gpu_cands() {
     const int V = 262144, MAXC = 1024;
     std::vector<float> lg((size_t)V);
     const NcSamplingParams cases[] = {{1.0f, 0.95f, 0.005f, 20}, {1.0f, 0.95f, 0.005f, 0}, {0.7f, 1.0f, 0.02f, 0},
-                                      {1.0f, 0.8f, 0.1f, 5}};
+                                      {1.0f, 0.8f, 0.1f, 5}, {1.0f, 0.95f, 0.0f, 20}, {0.7f, 0.9f, 0.0f, 5},
+                                      {1.0f, 1.0f, 0.0f, 50}};
     float *d_lg = nullptr, *d_max = nullptr, *d_val = nullptr;
     int32_t *d_cnt = nullptr, *d_id = nullptr;
     cudaMalloc(&d_lg, (size_t)V * sizeof(float));
@@ -2582,9 +2583,20 @@ static bool test_sampling_dist_from_gpu_cands() {
         for (const auto& sp : cases) {
             NcSamplingDist ref, got;
             nc_sampling_dist(lg.data(), V, sp, ref);
-            nc_filter_logits_f32(d_lg, V, sp.temp, 0.5f * sp.min_p, d_max, d_cnt, d_val, d_id, MAXC, nullptr);
+            // the engine's two filters (nc_engine.cu step_mtp_impl): half the min_p, or for min_p 0 with a top_k the
+            // cut max - D for D = 8, 16, 32 until at least top_k logits pass
             int32_t cnt = 0;
-            cudaMemcpy(&cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+            if (sp.min_p > 0.0f) {
+                nc_filter_logits_f32(d_lg, V, sp.temp, 0.5f * sp.min_p, d_max, d_cnt, d_val, d_id, MAXC, nullptr);
+                cudaMemcpy(&cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+            } else {
+                for (float D : {8.0f, 16.0f, 32.0f}) {
+                    nc_filter_logits_f32(d_lg, V, sp.temp, std::exp(-D / sp.temp), d_max, d_cnt, d_val, d_id, MAXC, nullptr);
+                    cudaMemcpy(&cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost);
+                    if (cnt > MAXC || cnt >= sp.top_k) break;
+                }
+                if (cnt < sp.top_k) cnt = 0;
+            }
             if (cnt <= 0 || cnt > MAXC) { ++fallback; continue; }
             std::vector<float> v((size_t)cnt);
             std::vector<int32_t> id((size_t)cnt);
@@ -2602,8 +2614,8 @@ static bool test_sampling_dist_from_gpu_cands() {
         }
     }
     cudaFree(d_lg); cudaFree(d_max); cudaFree(d_val); cudaFree(d_cnt); cudaFree(d_id);
-    ok = ok && checked >= 8;
-    std::printf("[%s] sampling distribution from the GPU min_p candidates == from the full row (%d cases bit-identical, "
+    ok = ok && checked >= 16;
+    std::printf("[%s] sampling distribution from the GPU candidates (min_p, or top_k) == from the full row (%d cases bit-identical, "
                 "%d over %d candidates)\n", ok ? "PASS" : "FAIL", checked, fallback, MAXC);
     return ok;
 }
