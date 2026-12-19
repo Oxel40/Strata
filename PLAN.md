@@ -556,6 +556,26 @@ so the scale can be recomputed from the BF16 weights.
 - **Testable without the full model:** the offline hit-rate simulator; the bit-exactness of the CPU kernels against
   the scalar and GPU kernels on random blocks.
 
+**M4 so far** (2026-12-19, `tools/nc_eprof.py`, commit after `bd4e5c47d`):
+- *Profile*: `strata-nano/quant/calib.eprof`, the imatrix's routing counts on the 80k-token calibration text. 22.36M
+  expert uses; 37 of 14,336 experts never used.
+- *Offline hit rate*: the held-out trace (`calib/heldout-taps`, 8,192 tokens of other text, all 28 MoE layers),
+  replayed token by token. Share of expert uses found in VRAM:
+
+  | slots/layer | VRAM experts | static (profile) | LRU | promote 3 | best static |
+  |---:|---:|---:|---:|---:|---:|
+  | 64 | 1,792 | 40.6 % | 71.0 % | 68.4 % | 49.0 % |
+  | 91 | 2,548 (official BF16+MXFP4 load) | 48.7 % | 77.3 % | 75.1 % | 57.9 % |
+  | 116 | 3,248 (3.29 bpw fit test) | 55.4 % | 81.5 % | 79.5 % | 64.6 % |
+  | 150 | 4,200 | 63.0 % | 85.8 % | 84.0 % | 72.1 % |
+  | 200 | 5,600 | 71.9 % | 90.2 % | 88.6 % | 80.6 % |
+  | 256 | 7,168 | 80.1 % | 93.5 % | 92.2 % | 87.7 % |
+
+  Routing has strong locality from token to token, so dynamic promotion beats even the best fixed set for this text by
+  about 15 points. A profile helps only the cold start. What remains to measure on the card: the PCIe cost of the
+  swaps (this replay counts hits, not time), and the numerics issue from M3 (promotion makes outputs depend on
+  history at the near-tie level).
+
 ### M5: MTP
 
 - Load the MTP layer (from the official checkpoint, or ggml-org's separate GGUF). Check the MTP taps against the
