@@ -625,6 +625,22 @@ so the scale can be recomputed from the BF16 weights.
 
   GA is the decided budget (experts 3.3 bpw, dense as in 1.7) and beats APEX at the same size. BK keeps the file
   size and moves 3.45 GB from the dense part to the experts; it is 32 % below APEX's KL.
+  BA (BK's budget with IQ3 up-projections) is 0.0259; C1 (only Q3_K/Q3_K and MXFP4 pairs, the fast kernels, see
+  M3) is 0.0305 at 45.87 GB. Dense Q6_K (experts MXFP4) costs 0.0049, against Q8_0's 0.0025.
+- *Rule 5 on C1* (2026-12-19, commit `25d641d40`; the M2 prompt set `dumps/m2/prompts.json`, sha256 `798d81dc…`,
+  all 2,785 positions; `strata-nano/dumps/q5/`). The engine (`--promote 0`) against the fp32 reference on the same
+  GGUF (`nemochonk_ref.py --weights-gguf`), with the serve-mode reference on the same GGUF as the floor:
+
+  | | engine | floor (serve) | aggregate gate |
+  |---|---:|---:|---|
+  | mean KL | 0.00269 | 0.00350 | pass |
+  | KL p99 | 0.0230 | 0.0247 | pass |
+  | top-1 | 98.17 % (51 misses) | 98.24 % (49 misses) | **fails by 2 positions** |
+
+  KL and p99 are below the floor, and the top-1 difference of 2 out of about 50 misses is inside counting noise
+  (about ±7), but the gate as written fails. The reference has the engine's exact weights. It does not model the
+  Q8_1 rounding of the expert activations in the K-quant kernels (`--act-q8` does; not run on the real model).
+  For comparison, the official weights in M2: engine 0.00172 / 0.0146 / 98.78 % vs floor 0.00192 / 0.0192 / 98.56 %.
 
 ### M4: Expert placement by routing profile
 
