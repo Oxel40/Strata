@@ -5,8 +5,8 @@
 
 The cells are those of ~/.cache/factory-steer/enginebench/bench.py (2026-12-01): `short` (a one-line coding request,
 400 tokens out, 3 reps), `4k` (13,500 chars of llama.cpp `src/*.cpp` + "Summarize ...", 256 out, 3 reps) and `32k`
-(108,000 chars, 256 out, 1 rep), plus the long-context cells `64k` and `128k` (216,000 / 440,000 chars, not run by
-default), each greedy and with the production sampler (T 1.0, top-p 0.95, top-k 20). A
+(108,000 chars, 256 out, 1 rep), plus the long-context cells `64k`, `128k`, `256k`, `512k`, `700k` and `1m` (216,000
+to 3,150,000 chars; `1m` reads on into src/models/; not run by default), each greedy and with the production sampler (T 1.0, top-p 0.95, top-k 20). A
 nonce line makes every prompt unique, so nothing comes from the prefix cache. Prefill and decode tok/s are the
 server's own `timings`. Never point it at port 8080.
 """
@@ -23,13 +23,17 @@ import urllib.request
 
 CELLS = {"short": (0, 400, 3), "4k": (13500, 256, 3), "32k": (108000, 256, 1),
          # not factory cells: long-context checks (about 62K, 121K, 246K, 490K and 700K tokens; the server needs --ctx 131072 / 262144 / 524288 / 1048576)
-         "64k": (216000, 256, 1), "128k": (440000, 256, 1), "256k": (880000, 256, 1), "512k": (1800000, 256, 1), "700k": (2500000, 256, 1)}
+         "64k": (216000, 256, 1), "128k": (440000, 256, 1), "256k": (880000, 256, 1), "512k": (1800000, 256, 1), "700k": (2500000, 256, 1),
+         "1m": (3150000, 256, 1)}
 SAMPLE_PROD = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
 
 
 def corpus_text(d: str, n: int) -> str:
     parts, total = [], 0
-    for f in sorted(glob.glob(os.path.join(d, "*.cpp"))):
+    top = sorted(glob.glob(os.path.join(d, "*.cpp")))
+    # then the subfolders (llama.cpp's src/models/), for the 1m cell; the smaller cells end before them
+    sub = sorted(f for f in glob.glob(os.path.join(d, "**", "*.cpp"), recursive=True) if os.path.dirname(f) != d.rstrip("/"))
+    for f in top + sub:
         s = open(f, errors="replace").read()
         parts.append("// file: %s\n%s" % (os.path.basename(f), s))
         total += len(s)
