@@ -860,3 +860,62 @@ so the scale can be recomputed from the BF16 weights.
 
     (T 0, 1 rep per long cell; BF16 KV at 4K / 32K: 1,811 / 69.2 and 1,709 / 62.2.) `nano-serve.sh` now runs
     `--ctx 524288 --elastic 1`. Output quality past 120K tokens is not checked.
+22. Long context, part 2 (2026-12-20). RX 7800 XT / 7700X / 64 GB, MXQ8, MTP depth 2, chunk 4096, factory paused.
+    - **DSA top-k for prefill tiles.** A 490K prefill spent 33 % of its GPU time in `k_dsa_radix_topk` (one block per
+      query row, 1.3 ms per 32-row tile). Prefill tiles of up to 32 rows (`NC_DSA_TOPK_ROWS`) now use the multi-block
+      top-k that decode used (`NC_DSA_MULTI_ROWS=6` is the old split). Its scratch rows have a fixed stride now
+      (`nc_dsa_topk_scratch_row_words(max_ctx)`): it was 2052 + the call's length, and `k_dsa_find_bin11` clears only
+      the histogram it read, so a row that moved counted the last call's meta words and candidates as histogram.
+      **This was a bug in `3fbcf689a` and earlier too**, for rows 1-2 of the 3-row MTP verify past 8,192 tokens: with
+      the old stride about 3,500 of a verify call's 6,144 indices differ from the radix top-k in every call after the
+      first (unit test, 10 calls). So the second and third token of an MTP step attended mostly to the wrong keys in
+      the DSA layers. The new unit test runs calls of 1-32 rows and changing length on one scratch against the radix
+      top-k (0 differ). The 120K check below found it: 8-bit vs BF16 KV KL was 0.50 from position 8,192 on.
+    - **8-bit KV attention.** Rows are 256 unsigned bytes (q + 128), then the 8 fp16 block scales (272 bytes as before;
+      internal format). The `k_mqa_attn_mqa16` loop converts a byte with one `v_cvt_f32_ubyte`, applies the scale once
+      per key after the dot product and the offset with `sum(q)`. Warp sums and maxima use DPP `row_xmask` and
+      `v_permlanex16` on RDNA instead of `ds_bpermute` (bit-identical, checked on 6.4M random warps). Attention per
+      4,096-token chunk at 31K (median of 90 calls): BF16 42.5 -> 40.2 ms, 8-bit 46.9 -> 42.3 ms. What remains is
+      about 8 vector instructions per key (74 vs 66 in the loop: byte conversions, which cannot dual-issue, the scale,
+      the offset). No effect (reverted): fp32 scales in shared memory, a ballot mask for padded keys, a register
+      prefetch of the next key tile; the kernel is compute-bound. A WMMA kernel would widen the gap (8-bit rows need
+      about 3 conversion ops per V element, BF16 0.5).
+    - **Expert slots** borrowed by the KV cache come evenly from the 28 MoE layers: each layer's slot pool starts on a
+      VMM chunk boundary (89 slots at load, was 90), the layer with the most mapped chunks gives the next one, and the
+      most recently used experts of its dropped slots move into its least recently used kept ones. VRAM hit rate at
+      490K: 8-bit KV 35.6 -> 52.9 %, BF16 19.5 -> 41.9 %.
+    - **Staged KV**, `--kv-vram-tokens N` (default 0, off): the K/V rows of the newest N positions (a ring; a power of
+      two, at least 16,384 and 2 chunks) stay in VRAM; every row is also written to pinned host memory, allocated at
+      load (all `--ctx` rows: 4.78 GiB at 1M with 8-bit KV, 9.00 GiB BF16; non-coherent on HIP, where coherent memory
+      made the copies about 50 % slower; allocating during a prefill cost 7-14 s per 360 MB). The indexer keys stay in
+      VRAM. A prefill chunk of >= 64 tokens copies each layer's older rows into a VRAM staging buffer on its own
+      stream, one layer ahead (with `--elastic`, mapped from the expert slots for the prefill only); decode reads them
+      over PCIe. Cost on short prompts about 0.5 % (the write-through).
+    - The first request after a load pays a one-time stall of 0.5-1.6 s in one kernel of its first prefill chunk
+      (seen in 3 profiles); time a warmed server.
+    - `--ids @FILE` reads the ids from a file.
+
+    Quality (8-bit KV, new row layout and kernel; DPP and the top-k fix do not change the arithmetic): per tap with
+    forced routing on the 2,600-token prompt ALL GATES PASS (`dumps/q16`, logits KL 3.01e-4, gate 5.28e-4); rule-5
+    aggregate (`dumps/q17`) mean KL 0.00222 / 0.00309, p99 0.0160 / 0.0238, top-1 98.28 / 98.24 %, long 0.00120 /
+    0.00129 (floor 0.00133; the band of BF16-KV runs in decision 19 is 0.00234-0.00304; `toolcall`, 85 positions at
+    perplexity 1,650, swings 0.027-0.061 between runs). At 120,898 tokens (`dumps/q17/compare120k.txt`, against BF16
+    KV run 1 of `dumps/q15`): BF16 run 2 KL 0.00061, BF16 new build 0.00060, 8-bit 0.00065, 8-bit staged (32K ring)
+    0.00065; top-1 99.50-99.53 %. Staged decode: greedy without MTP, 31K prompt, 16K ring, 96 tokens identical to
+    unstaged (2 runs each). Unit tests ALL PASS (new: Q8_0 KV attention vs fp64 on the decoded cache, rel L2
+    1.7e-3; multi-block vs radix top-k).
+
+    Speed (T 0; `nc_speed_cells.py` on a warmed server, median of 3 at 4K / 32K / 128K, 1 run at 490K / 787K):
+
+    | --kv, --ctx | 4K | 32K | 128K | 490K | 787K |
+    |---|---|---|---|---|---|
+    | BF16, 524,288 | 1,836 / 69.0 | 1,762 / 62.5 | 1,637 / 63.3 | 1,292 / 51.8 (41.9 %) | |
+    | 8-bit, 524,288 | 1,823 / 64.3 | 1,750 / 64.2 | 1,625 / 64.7 | 1,286 / 52.2 (52.9 %) | |
+    | 8-bit, 1,048,576 | 1,818 / 70.0 | 1,746 / 62.9 | | | 1,115 / 45.9 (32.5 %) |
+    | 8-bit, 1,048,576, staged 131,072 | 1,807 / 71.0 | 1,737 / 62.8 | | 1,281 / 53.4 (56.5 %) | 1,113 / 47.5 (49.0 %) |
+    | BF16, 1,048,576, staged 131,072 | | | | 1,282 / 53.4 (54.3 %) | 1,112 / 48.1 (45.4 %) |
+
+    (prefill / decode tok/s, VRAM hit rate; before this decision 490K was 918 / 45.9 BF16 and 869 / 54.9 8-bit, 787K
+    646 / 45.2; decode moves with the MTP acceptance, 45-57 % in these runs.) 490K prefill profile now (8-bit,
+    `rocprofv3`, 361.8 s of GPU time): indexer scores 24.3 % (the O(n²) part), dense GEMMs 17.4 + 3.2 + 1.7 %,
+    attention 13.3 %, MoE 18.0 %, GDP 8.2 %, top-k 4 %.

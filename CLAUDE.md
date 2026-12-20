@@ -167,12 +167,23 @@ HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf
   is not bit-reproducible between runs anyway (two runs with the same settings differ after about 60 words).
 - gfx11 matrix-core paths: grouped experts (`NC_WMMA_MOE=0` / `NC_WMMA_MXFP4=0`), the DSA indexer prefill scores
   (`NC_WMMA_IDX=0`). Other switches for A/B: `NC_GEMM_PAD=0` (padded prefill GEMMs), `NC_GDP_SCAN=0` (GDP scan
-  kernel), `NC_MOE_INTER_TASKS=N` (rows per MXFP4 expert launch, default 8192), `NC_DSA_MULTI_ROWS=1`.
-- Long context: `--elastic 1` maps the KV cache as the context grows and takes the VRAM from the expert slots (back on
-  reset), so a large `--ctx` costs nothing until it is used (90 slots per MoE layer at load). KV is 11.25 KiB per token
-  with BF16, 7.0 KiB with `--kv q8_0` (8-bit K/V; the indexer keys stay BF16). BF16 KV fills the card at about 720K
-  tokens, 8-bit at about 1M. Measured (T 0): 490K tokens 918 / 45.9 tok/s (BF16 KV) and 869 / 54.9 (8-bit); 787K
-  tokens (8-bit, `--ctx 1048576`) 646 / 45.2. 8-bit KV costs 7-9 % prefill on short prompts.
+  kernel), `NC_MOE_INTER_TASKS=N` (rows per MXFP4 expert launch, default 8192), `NC_DSA_MULTI_ROWS=N` (rows up to
+  which the DSA top-k uses the multi-block kernel; default 32, 6 was the old split), `NC_ELASTIC_LOG=1` (prints the
+  slots per layer as the KV cache grows), `NC_STAGE_RING_MIN=N` (a smaller staged ring, for tests on short prompts).
+- Long context: `--elastic 1` maps the KV cache as the context grows and takes the VRAM from the expert slots, evenly
+  from the 28 MoE layers (back on reset), so a large `--ctx` costs nothing until it is used (89 slots per MoE layer at
+  load). KV is 11.25 KiB per token with BF16, 7.0 KiB with `--kv q8_0` (8-bit K/V; the indexer keys stay BF16). BF16
+  KV fills the card at about 720K tokens, 8-bit at about 1M.
+- Staged KV, `--kv-vram-tokens N` (off by default): the K/V rows of the newest N positions stay in VRAM, all rows are
+  also in pinned RAM (allocated at load: 4.78 GiB at `--ctx 1048576` with 8-bit KV, 9.00 GiB with BF16; count it in
+  `free -g`). A prefill copies the older rows in per chunk, decode reads them over PCIe. It frees VRAM for expert
+  slots at long context and lets BF16 KV go past 720K.
+- Measured (T 0, PLAN.md decision 22), prefill / decode tok/s: 4K 1,836 / 69, 32K 1,762 / 62, 128K 1,637 / 63,
+  490K 1,292 / 52 (BF16 KV). 8-bit KV is 0.5-1.4 % slower in prefill (its attention loop converts bytes and applies
+  scales), decode the same. 787K tokens with staged KV (`--ctx 1048576 --kv-vram-tokens 131072`): 1,113 / 47.5
+  (8-bit), 1,112 / 48.1 (BF16). The first request after a load pays a one-time stall of 0.5-1.6 s in its first
+  prefill chunk: warm up before timing.
+- Long prompts on the CLI: `--ids @FILE` reads the ids from a file (an argv string is limited to 128 KiB).
 - **Dumps of the long prompt (2,600 tokens) are about 13 GB per directory** (engine and each reference): about 41 GB for
   one forced-routing check. Check `df -h` first (the partition filled up on 2026-12-19) and delete the raw taps after
   the compare, keeping `compare.txt` and the logs.

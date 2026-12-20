@@ -109,7 +109,7 @@ void print_usage() {
         "  --system TEXT          Optional system prompt for --chat\n"
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
-        "  --ids CSV              Comma-separated token IDs\n"
+        "  --ids CSV|@FILE        Comma-separated token IDs, or a file of them (commas or whitespace)\n"
         "  --gen N                Max tokens to generate (default: 128)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
@@ -122,6 +122,9 @@ void print_usage() {
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
+        "  --kv-vram-tokens N     Keep K/V of the newest N positions in VRAM (rounded up to a power of two, >= 16384), all\n"
+        "                         of them in pinned RAM (allocated at load); older rows are read over PCIe in decode and\n"
+        "                         copied in per prefill chunk (default: 0, all in VRAM)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --stream-experts N     Prefill chunks of N+ tokens stream non-resident experts to the GPU (default: 32, the minimum; 0 = off)\n"
@@ -647,6 +650,7 @@ int main(int argc, char** argv) {
             opts.elastic = (v == "1" || v == "on" || v == "true");
         }
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
+        else if (a == "--kv-vram-tokens") opts.kv_vram_tokens = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--kv") {
             std::string v = nx();
             for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
@@ -875,7 +879,15 @@ int main(int argc, char** argv) {
     // Build prompt token IDs
     std::vector<int> prompt_ids;
     if (!ids_csv.empty()) {
-        prompt_ids = parse_csv_ints(ids_csv);
+        if (ids_csv[0] == '@') {   // --ids @FILE: ids separated by commas or whitespace (long prompts)
+            std::ifstream f(ids_csv.substr(1));
+            if (!f) { std::fprintf(stderr, "ERROR: --ids cannot open %s\n", ids_csv.c_str() + 1); return 1; }
+            std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            for (char& ch : all) if (ch == '\n' || ch == ' ' || ch == '\t' || ch == '\r') ch = ',';
+            prompt_ids = parse_csv_ints(all);
+        } else {
+            prompt_ids = parse_csv_ints(ids_csv);
+        }
     } else if (!chat_msg.empty()) {
         prompt_ids = tok.encode_chat_v15(chat_msg, system_msg, reasoning_effort);
     } else if (!prompt_txt.empty()) {

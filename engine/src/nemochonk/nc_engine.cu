@@ -236,6 +236,14 @@ struct GdpState {
     float* ssm_hist = nullptr;
 };
 
+// Staged KV (--kv-vram-tokens N): K/V rows of the newest ring_cap positions are in a VRAM ring (slot = pos % ring_cap),
+// and every row is also written to pinned host memory (blocks of kStageBlk rows), which the attention reads for older
+// positions: over PCIe in decode (the top-k rows only), from a VRAM staging copy in prefill chunks. The indexer keys
+// stay in VRAM for every position (the indexer scores all of them).
+constexpr int kStageBlkShift = 16;
+constexpr int kStageBlk = 1 << kStageBlkShift;
+constexpr int kStageMinT = 64;   // forwards of at least this many tokens copy the old rows to VRAM first
+
 struct DsaCache {
     NcKvType kv_type = NcKvType::BF16;
     void* k_cache = nullptr;
@@ -244,6 +252,16 @@ struct DsaCache {
     NcVmmRange k_vmm;
     NcVmmRange v_vmm;
     NcVmmRange idx_vmm;
+    bool staged = false;
+    int ring_cap = 0;               // power of two
+    int ring_lo = 0, ring_hi = 0;   // the ring holds positions [ring_lo, ring_hi)
+    size_t row_b = 0;
+    uint8_t* host_k_base = nullptr;                 // pinned host copy of rows [0, max_ctx), allocated at load
+    uint8_t* host_v_base = nullptr;
+    std::vector<uint8_t*> host_k, host_v;           // its blocks (kStageBlk rows each)
+    std::vector<const void*> dhost_k, dhost_v;      // the same blocks as device pointers
+    cudaEvent_t wt_ev[2] = {nullptr, nullptr};      // the last two write-throughs (on the GPU's stage_stream)
+    uint64_t wt_n = 0;
 };
 
 struct MtpWeights {
@@ -287,6 +305,7 @@ struct GpuCtx {
     static constexpr int GROUP_PKT_RING = 32;
     static constexpr int CPU_OUT_RING  = 4;
     static constexpr int IDX_TILE      = 32;
+    static_assert(IDX_TILE <= NC_DSA_TOPK_ROWS, "prefill tiles use the multi-block top-k scratch rows");
     int dev_id = 0;
     int sm_version = 80;
     bool has_bf16_tc = true;
@@ -362,6 +381,7 @@ struct GpuCtx {
     __nv_bfloat16* d_idx_w = nullptr;
     float*         d_idx_scores = nullptr;
     uint32_t*      d_idx_topk_scratch = nullptr;
+    size_t         idx_topk_scratch_rs = 0;   // words per row of d_idx_topk_scratch (nc_dsa_topk_scratch_row_words)
     int32_t*       d_idx_topk = nullptr;
     float*         d_attn_split_o = nullptr;
     float*         d_attn_split_ml = nullptr;
@@ -442,8 +462,26 @@ struct GpuCtx {
     std::vector<MoeLayerWeights*> elastic_moes;
     std::vector<size_t> elastic_moe_off;
     std::vector<int> elastic_moe_max_slots;
+    // per MoE layer: its first chunk in elastic_exp_vmm (layers start on a chunk boundary), its chunk count, and how
+    // many of those (a prefix) are mapped. The KV borrows from the layer with the largest mapped share, so the expert
+    // slots shrink evenly over the layers instead of the last layers losing all of theirs.
+    std::vector<int64_t> elastic_moe_c0, elastic_moe_nch, elastic_moe_mapped;
     std::vector<DsaCache*> elastic_dsas;
     int kv_mapped_tokens = 0;
+    // staged KV: this GPU's caches, and the VRAM staging copy of old K/V rows for prefill (shared by the layers;
+    // --elastic maps it only for prefill and gives it back to the experts in decode)
+    std::vector<DsaCache*> staged_dsas;
+    uint8_t* stage_k = nullptr;
+    uint8_t* stage_v = nullptr;
+    NcVmmRange stage_k_vmm, stage_v_vmm;
+    int stage_tokens = 0;           // rows the staging buffers hold (mapped, or allocated)
+    // the host copies run on their own stream: on g.stream they waited behind the prefill expert stream's DMA queue
+    // (copy_stream) and stalled the compute (staged prefill 10-40 % slower)
+    cudaStream_t stage_stream = nullptr;
+    cudaEvent_t stage_app_ev = nullptr, stage_ready_ev = nullptr, stage_free_ev = nullptr;
+    bool stage_used = false;
+    const DsaCache* stage_pref_dc = nullptr;   // the cache whose rows [0, stage_pref_split) the staging copy holds
+    int stage_pref_split = 0;
     // --elastic: free VRAM the KV growth leaves alone (opts.vram_reserve_gib, the headroom the expert placement kept);
     // past it the KV takes chunks from the expert pool. Without this the growth used up the headroom and later
     // runtime allocations (kernel scratch, BLAS workspaces) failed: "out of memory" at 64K tokens on a 16 GB card.
@@ -483,8 +521,26 @@ struct GpuCtx {
         elastic_moes.clear();
         elastic_moe_off.clear();
         elastic_moe_max_slots.clear();
+        elastic_moe_c0.clear(); elastic_moe_nch.clear(); elastic_moe_mapped.clear();
         elastic_dsas.clear();
         kv_mapped_tokens = 0;
+        if (stage_stream) cudaStreamSynchronize(stage_stream);
+        for (DsaCache* dc : staged_dsas) {
+            for (cudaEvent_t& e : dc->wt_ev) if (e) { cudaEventDestroy(e); e = nullptr; }
+            if (dc->host_k_base) cudaFreeHost(dc->host_k_base);
+            if (dc->host_v_base) cudaFreeHost(dc->host_v_base);
+            dc->host_k_base = dc->host_v_base = nullptr;
+            dc->host_k.clear(); dc->host_v.clear(); dc->dhost_k.clear(); dc->dhost_v.clear();
+        }
+        staged_dsas.clear();
+        stage_k_vmm.release(); stage_v_vmm.release();
+        stage_k = stage_v = nullptr;
+        stage_tokens = 0;
+        for (cudaEvent_t* e : {&stage_app_ev, &stage_ready_ev, &stage_free_ev}) if (*e) { cudaEventDestroy(*e); *e = nullptr; }
+        if (stage_stream) { cudaStreamDestroy(stage_stream); stage_stream = nullptr; }
+        stage_used = false;
+        stage_pref_dc = nullptr;
+        stage_pref_split = 0;
         auto free_host = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
         free_host(h_topk_ids); free_host(h_topk_wts);
         free_host(h_latent_in); free_host(h_latent_cpu);
@@ -775,47 +831,107 @@ struct NcEngine::Impl {
         return (int64_t)((bytes + gran - 1) / gran);
     }
 
-    static void sync_elastic_moe_slots(GpuCtx& g) {
-        const uint64_t mapped_b = g.elastic_exp_vmm.mapped_bytes();
-        for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
-            MoeLayerWeights* mp = g.elastic_moes[i];
-            const size_t off_b = g.elastic_moe_off[i];
-            const int max_sl = g.elastic_moe_max_slots[i];
-            const size_t eb_tot = mp->eb.total();
-            int new_sl = 0;
-            if (mapped_b > off_b && eb_tot > 0) {
-                new_sl = (int)std::min<uint64_t>((uint64_t)max_sl, (mapped_b - off_b) / eb_tot);
-            }
-            if (new_sl < mp->vram_slots) {
-                for (int s = new_sl; s < mp->vram_slots; ++s) {
-                    const int e = mp->slot_to_expert[(size_t)s];
-                    if (e >= 0) {
-                        mp->expert_to_slot[(size_t)e] = -1;
-                        mp->slot_to_expert[(size_t)s] = -1;
-                    }
-                    mp->slot_last_use[(size_t)s] = 0;
+    static int elastic_layer_slots(const GpuCtx& g, size_t i, int64_t mapped_chunks) {
+        const size_t eb_tot = g.elastic_moes[i]->eb.total();
+        if (eb_tot == 0 || mapped_chunks <= 0) return 0;
+        return (int)std::min<uint64_t>((uint64_t)g.elastic_moe_max_slots[i],
+                                       (uint64_t)mapped_chunks * g.elastic_exp_vmm.granularity() / eb_tot);
+    }
+
+    // Layer m drops to new_sl slots. Keep its most recently used experts: each expert in a dropped slot that was used
+    // more recently than the oldest kept one (or an empty kept slot) is copied over it (device to device) first.
+    // Callers have drained the GPU (drain_elastic_gpu), and the copies finish before the chunk is unmapped.
+    static void shrink_layer_slots(GpuCtx& g, MoeLayerWeights& m, int new_sl) {
+        bool copied = false;
+        const size_t eb_tot = m.eb.total();
+        for (int s = new_sl; s < m.vram_slots; ++s) {
+            const int e = m.slot_to_expert[(size_t)s];
+            if (e >= 0 && new_sl > 0) {
+                int v = -1;
+                uint64_t v_key = m.slot_last_use[(size_t)s] + 1;
+                for (int k = 0; k < new_sl; ++k) {
+                    const uint64_t key = (m.slot_to_expert[(size_t)k] < 0) ? 0 : m.slot_last_use[(size_t)k] + 1;
+                    if (key < v_key) { v_key = key; v = k; }
+                }
+                if (v >= 0) {
+                    cudaMemcpyAsync(m.gpu_slot_base(v, m.eb), m.gpu_slot_base(s, m.eb), eb_tot, cudaMemcpyDeviceToDevice, g.stream);
+                    copied = true;
+                    const int ev = m.slot_to_expert[(size_t)v];
+                    if (ev >= 0) m.expert_to_slot[(size_t)ev] = -1;
+                    m.expert_to_slot[(size_t)e] = v;
+                    m.slot_to_expert[(size_t)v] = e;
+                    m.slot_last_use[(size_t)v] = m.slot_last_use[(size_t)s];
+                    m.slot_to_expert[(size_t)s] = -1;
                 }
             }
+            const int e2 = m.slot_to_expert[(size_t)s];
+            if (e2 >= 0) {
+                m.expert_to_slot[(size_t)e2] = -1;
+                m.slot_to_expert[(size_t)s] = -1;
+            }
+            m.slot_last_use[(size_t)s] = 0;
+        }
+        if (copied) cudaStreamSynchronize(g.stream);
+        m.vram_slots = std::min(m.vram_slots, new_sl);
+    }
+
+    // after chunks came back: each layer uses the slots its mapped chunks hold (new slots start empty)
+    static void sync_elastic_moe_slots(GpuCtx& g) {
+        for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
+            MoeLayerWeights* mp = g.elastic_moes[i];
+            const int new_sl = elastic_layer_slots(g, i, g.elastic_moe_mapped[i]);
+            if (new_sl < mp->vram_slots) shrink_layer_slots(g, *mp, new_sl);
             mp->vram_slots = new_sl;
         }
     }
 
+    // one chunk for the KV, from the layer with the largest mapped share (ties: the later layer)
     static uint64_t borrow_expert_chunk(GpuCtx& g, NcStats& stats) {
-        const int64_t mapped_n = g.elastic_exp_vmm.mapped_prefix();
-        if (mapped_n <= 0) return 0;
-        const uint64_t h = g.elastic_exp_vmm.unmap(mapped_n - 1);
+        int best = -1;
+        double best_share = 0.0;
+        for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
+            if (g.elastic_moe_mapped[i] <= 0 || g.elastic_moe_nch[i] <= 0) continue;
+            const double share = (double)g.elastic_moe_mapped[i] / (double)g.elastic_moe_nch[i];
+            if (best < 0 || share >= best_share) { best = (int)i; best_share = share; }
+        }
+        if (best < 0) return 0;
+        const size_t bi = (size_t)best;
+        MoeLayerWeights& m = *g.elastic_moes[bi];
+        const int new_sl = elastic_layer_slots(g, bi, g.elastic_moe_mapped[bi] - 1);
+        if (new_sl < m.vram_slots) shrink_layer_slots(g, m, new_sl);
+        const uint64_t h = g.elastic_exp_vmm.unmap(g.elastic_moe_c0[bi] + g.elastic_moe_mapped[bi] - 1);
         if (h == 0) return 0;
-        sync_elastic_moe_slots(g);
+        g.elastic_moe_mapped[bi] -= 1;
         stats.elastic_borrows += 1;
         return h;
+    }
+
+    // a chunk back from the KV, to the layer with the smallest mapped share: 1 mapped, 0 every layer is full (the
+    // caller keeps h), -1 the mapping failed (h is freed)
+    static int return_expert_chunk(GpuCtx& g, uint64_t h) {
+        int best = -1;
+        double best_share = 2.0;
+        for (size_t i = 0; i < g.elastic_moes.size(); ++i) {
+            if (g.elastic_moe_mapped[i] >= g.elastic_moe_nch[i]) continue;
+            const double share = (double)g.elastic_moe_mapped[i] / (double)g.elastic_moe_nch[i];
+            if (share < best_share) { best = (int)i; best_share = share; }
+        }
+        if (best < 0) return 0;
+        const size_t bi = (size_t)best;
+        const int64_t c = g.elastic_moe_c0[bi] + g.elastic_moe_mapped[bi];
+        bool given = false;
+        if (!g.elastic_exp_vmm.map_range(c, c + 1, [&]() -> uint64_t { given = true; return h; })) return given ? -1 : 0;
+        g.elastic_moe_mapped[bi] += 1;
+        return 1;
     }
 
     static bool map_dsa_to_tokens(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, int tokens,
                                   NcStats* stats, std::string& err) {
         const uint64_t gran = dc.k_vmm.granularity();
         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
-        const int64_t ck = kv_chunks_for_bytes(tokens, kv_row_b, gran);
-        const int64_t cv = kv_chunks_for_bytes(tokens, kv_row_b, gran);
+        const int kv_rows = dc.staged ? std::min(tokens, dc.ring_cap) : tokens;
+        const int64_t ck = kv_chunks_for_bytes(kv_rows, kv_row_b, gran);
+        const int64_t cv = kv_chunks_for_bytes(kv_rows, kv_row_b, gran);
         const int64_t ci = kv_chunks_for_bytes(tokens, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16), gran);
         auto take_fn = [&]() -> uint64_t {
             size_t free_b = 0, tot_b = 0;
@@ -837,12 +953,66 @@ struct NcEngine::Impl {
         return true;
     }
 
+    // --kv-vram-tokens: the ring size (a power of two, at least 16K tokens and 2 prefill chunks), 0 when every row fits
+    static int staged_ring_cap(const NcEngineOpts& opts) {
+        if (opts.kv_vram_tokens <= 0) return 0;
+        int cap = 1;
+        // NC_STAGE_RING_MIN: a smaller minimum ring, for tests that exercise the staged path on short prompts
+        static const int ring_min = [] { const char* e = std::getenv("NC_STAGE_RING_MIN"); return e ? std::max(64, std::atoi(e)) : 16384; }();
+        const int want = std::max({opts.kv_vram_tokens, ring_min, 2 * opts.max_chunk});
+        while (cap < want) cap <<= 1;
+        return cap < opts.max_ctx ? cap : 0;
+    }
+
     bool alloc_dsa_cache(GpuCtx& g, DsaCache& dc, const NcConfig& cfg, const NcEngineOpts& opts, std::string& err) {
         dc.kv_type = opts.kv_type;
         const size_t kv_row_b = nc_kv_row_bytes(cfg.head_dim, dc.kv_type);
+        dc.row_b = kv_row_b;
+        dc.ring_cap = staged_ring_cap(opts);
+        dc.staged = dc.ring_cap > 0;
+        const size_t kv_rows = dc.staged ? (size_t)dc.ring_cap : (size_t)opts.max_ctx;
+        if (dc.staged) {
+            if (cfg.head_dim != 256 || (cfg.n_heads % 16) != 0 || cfg.n_kv_heads != 1 ||
+                opts.max_ctx > NC_KV_MAX_BLK * kStageBlk) {
+                err = "--kv-vram-tokens needs head_dim 256, 16 query heads per KV head and --ctx <= " +
+                      std::to_string(NC_KV_MAX_BLK * kStageBlk);
+                return false;
+            }
+            const int stage_rows = opts.max_ctx - dc.ring_cap;
+            if (cudaEventCreateWithFlags(&dc.wt_ev[0], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&dc.wt_ev[1], cudaEventDisableTiming) != cudaSuccess) {
+                err = "staged KV: cudaEventCreate failed";
+                return false;
+            }
+            if (g.staged_dsas.empty()) {   // this GPU's staging buffers, shared by its DSA layers
+                if (cudaStreamCreateWithFlags(&g.stage_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&g.stage_app_ev, cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&g.stage_ready_ev, cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&g.stage_free_ev, cudaEventDisableTiming) != cudaSuccess) {
+                    err = "staged KV: stream / event creation failed";
+                    return false;
+                }
+                if (!opts.elastic) {
+                    if (!(g.stage_k = g.dev_alloc<uint8_t>((size_t)stage_rows * kv_row_b, err))) return false;
+                    if (!(g.stage_v = g.dev_alloc<uint8_t>((size_t)stage_rows * kv_row_b, err))) return false;
+                    g.stage_tokens = stage_rows;
+                } else {
+                    if (!g.stage_k_vmm.reserve(g.dev_id, (uint64_t)stage_rows * kv_row_b) ||
+                        !g.stage_v_vmm.reserve(g.dev_id, (uint64_t)stage_rows * kv_row_b)) {
+                        err = "CUDA VMM reserve failed for the KV staging buffer on GPU " + std::to_string(g.dev_id);
+                        return false;
+                    }
+                    g.stage_k = reinterpret_cast<uint8_t*>(g.stage_k_vmm.base());
+                    g.stage_v = reinterpret_cast<uint8_t*>(g.stage_v_vmm.base());
+                    g.stage_tokens = 0;
+                }
+            }
+            if (!alloc_staged_host(dc, opts.max_ctx, err)) return false;
+            g.staged_dsas.push_back(&dc);
+        }
         if (!opts.elastic) {
-            if (!(dc.k_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
-            if (!(dc.v_cache     = g.dev_alloc<uint8_t>((size_t)opts.max_ctx * kv_row_b, err))) return false;
+            if (!(dc.k_cache     = g.dev_alloc<uint8_t>(kv_rows * kv_row_b, err))) return false;
+            if (!(dc.v_cache     = g.dev_alloc<uint8_t>(kv_rows * kv_row_b, err))) return false;
             if (!(dc.idx_k_cache = g.dev_alloc<__nv_bfloat16>((size_t)opts.max_ctx * cfg.dsa_head_dim, err))) return false;
             return true;
         }
@@ -850,8 +1020,8 @@ struct NcEngine::Impl {
             err = "CUDA VMM (--elastic) is not supported on GPU " + std::to_string(g.dev_id);
             return false;
         }
-        if (!dc.k_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * kv_row_b) ||
-            !dc.v_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * kv_row_b) ||
+        if (!dc.k_vmm.reserve(g.dev_id, (uint64_t)kv_rows * kv_row_b) ||
+            !dc.v_vmm.reserve(g.dev_id, (uint64_t)kv_rows * kv_row_b) ||
             !dc.idx_vmm.reserve(g.dev_id, (uint64_t)opts.max_ctx * cfg.dsa_head_dim * 2)) {
             err = "CUDA VMM reserve failed for DSA KV cache on GPU " + std::to_string(g.dev_id);
             return false;
@@ -870,6 +1040,7 @@ struct NcEngine::Impl {
         cudaSetDevice(g.dev_id);
         cudaStreamSynchronize(g.stream);
         if (g.copy_stream) cudaStreamSynchronize(g.copy_stream);
+        if (g.stage_stream) cudaStreamSynchronize(g.stage_stream);
         for (MoeLayerWeights* mp : g.elastic_moes) {
             if (mp->promo_in_flight) {
                 for (int pi = 0; pi < mp->promo_count; ++pi) {
@@ -887,7 +1058,104 @@ struct NcEngine::Impl {
         }
     }
 
-    bool ensure_kv_mapped(int need_tokens, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats, std::string& err) {
+    // Pinned, device-mapped host memory for the staged KV rows. On HIP not the coherent (fine-grained) memory the shim
+    // makes of every mapped allocation: the rows are only handed over at stream / kernel boundaries, and coherent memory
+    // made the copies about 50 % slower (17 MB: 0.93 vs 0.63 ms, first copy 15.8 ms; gfx1101, ROCm 10.2).
+    static cudaError_t staged_host_alloc(uint8_t** p, size_t bytes) {
+#if defined(STRATA_USE_HIP)
+        return hipHostMalloc(reinterpret_cast<void**>(p), bytes,
+                             hipHostMallocMapped | hipHostMallocPortable | hipHostMallocNonCoherent);
+#else
+        return cudaHostAlloc(p, bytes, cudaHostAllocPortable | cudaHostAllocMapped);
+#endif
+    }
+
+    // staged KV: the pinned host copy of rows [0, max_ctx), allocated at load. Allocating it as the context grew cost
+    // 7-14 s per 360 MB in a running prefill (mapping host memory into the GPU's address space while kernels run).
+    static bool alloc_staged_host(DsaCache& dc, int max_ctx, std::string& err) {
+        const int nblk = (max_ctx + kStageBlk - 1) / kStageBlk;
+        const size_t blk_b = (size_t)kStageBlk * dc.row_b;
+        const size_t bytes = (size_t)nblk * blk_b;
+        void* dk = nullptr;
+        void* dv = nullptr;
+        if (staged_host_alloc(&dc.host_k_base, bytes) != cudaSuccess || staged_host_alloc(&dc.host_v_base, bytes) != cudaSuccess ||
+            cudaHostGetDevicePointer(&dk, dc.host_k_base, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer(&dv, dc.host_v_base, 0) != cudaSuccess) {
+            err = "staged KV: pinned host allocation of 2 x " + std::to_string(bytes >> 20) + " MiB failed";
+            return false;
+        }
+        for (int b = 0; b < nblk; ++b) {
+            dc.host_k.push_back(dc.host_k_base + (size_t)b * blk_b);
+            dc.host_v.push_back(dc.host_v_base + (size_t)b * blk_b);
+            dc.dhost_k.push_back(static_cast<const uint8_t*>(dk) + (size_t)b * blk_b);
+            dc.dhost_v.push_back(static_cast<const uint8_t*>(dv) + (size_t)b * blk_b);
+        }
+        return true;
+    }
+
+    // --elastic staged KV: the staging buffers hold `rows` old rows for a prefill forward (taken like KV chunks, from
+    // free VRAM or the expert slots), and nothing in decode (the chunks go back to the experts)
+    bool map_stage_rows(GpuCtx& g, int rows, NcStats& stats, std::string& err) {
+        if (g.staged_dsas.empty() || g.stage_k_vmm.chunks() == 0) return true;
+        const size_t row_b = g.staged_dsas[0]->row_b;
+        const uint64_t gran = g.stage_k_vmm.granularity();
+        if (rows > 0) {
+            if (rows <= g.stage_tokens) return true;
+            const int step = 16384;
+            const int target = std::min<int>((int)(g.stage_k_vmm.chunks() * gran / row_b), ((rows + step - 1) / step) * step);
+            drain_elastic_gpu(g);
+            auto take_fn = [&]() -> uint64_t {
+                size_t free_b = 0, tot_b = 0;
+                if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b >= g.vmm_headroom + gran) {
+                    uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
+                    if (h != 0) return h;
+                }
+                return borrow_expert_chunk(g, stats);
+            };
+            const int64_t c = kv_chunks_for_bytes(target, row_b, gran);
+            if (!g.stage_k_vmm.map_range(0, c, take_fn) || !g.stage_v_vmm.map_range(0, c, take_fn)) {
+                err = "staged KV: out of VRAM for the staging buffer (" + std::to_string(rows) + " rows) on GPU " +
+                      std::to_string(g.dev_id);
+                return false;
+            }
+            g.stage_tokens = (int)std::min<int64_t>(c * (int64_t)gran / (int64_t)row_b, target);
+            return true;
+        }
+        if (g.stage_tokens == 0) return true;
+        drain_elastic_gpu(g);
+        std::vector<uint64_t> freed;
+        for (NcVmmRange* r : {&g.stage_k_vmm, &g.stage_v_vmm}) {
+            for (int64_t c = r->chunks() - 1; c >= 0; --c) {
+                const uint64_t h = r->unmap(c);
+                if (h != 0) freed.push_back(h);
+            }
+        }
+        g.stage_tokens = 0;
+        g.stage_pref_dc = nullptr;
+        size_t back = 0;
+        for (uint64_t h : freed) {
+            const int rr = g.elastic_exp_vmm.chunks() > 0 ? return_expert_chunk(g, h) : 0;
+            if (rr == 0) nc_vmm_chunk_free(h);
+            if (rr > 0) ++back;
+        }
+        if (back > 0) {
+            sync_elastic_moe_slots(g);
+            stats.elastic_returns += (uint64_t)back;
+        }
+        return true;
+    }
+
+    // T: tokens of the coming forward (a prefill chunk, or a decode / verify / draft step)
+    bool ensure_kv_mapped(int need_tokens, int T, const NcConfig& cfg, const NcEngineOpts& opts, NcStats& stats,
+                          std::string& err) {
+        if (opts.elastic) {
+            for (auto& g : gpus) {
+                if (g.staged_dsas.empty()) continue;
+                const int cap = g.staged_dsas[0]->ring_cap;
+                const int rows = (T >= kStageMinT) ? std::max(0, need_tokens - cap) : 0;
+                if (!map_stage_rows(g, rows, stats, err)) return false;
+            }
+        }
         if (!opts.elastic) return true;
         const int step = std::max(1024, opts.kv_init_tokens);
         const int target = std::min(opts.max_ctx, ((need_tokens + step - 1) / step) * step);
@@ -898,6 +1166,13 @@ struct NcEngine::Impl {
                 if (!map_dsa_to_tokens(g, *dc, cfg, target, &stats, err)) return false;
             }
             g.kv_mapped_tokens = target;
+            static const bool log_el = std::getenv("NC_ELASTIC_LOG") != nullptr;
+            if (log_el && !g.elastic_moes.empty()) {
+                int lo = 1 << 30, hi = 0;
+                for (MoeLayerWeights* mp : g.elastic_moes) { lo = std::min(lo, mp->vram_slots); hi = std::max(hi, mp->vram_slots); }
+                std::fprintf(stderr, "[nc] elastic: KV %d tokens, expert slots per layer %d..%d, borrows %llu\n", target, lo, hi,
+                             (unsigned long long)stats.elastic_borrows);
+            }
         }
         return true;
     }
@@ -921,21 +1196,34 @@ struct NcEngine::Impl {
                         if (h != 0) freed.push_back(h);
                     }
                 };
-                shrink_one(dc->k_vmm, kv_row_b);
-                shrink_one(dc->v_vmm, kv_row_b);
+                if (dc->staged) {
+                    // keep the ring's first init_tok slots; what they hold is reloaded from the host copy when needed
+                    const int keep_tok = std::min(init_tok, dc->ring_cap);
+                    const int64_t keep = kv_chunks_for_bytes(keep_tok, kv_row_b, gran);
+                    for (NcVmmRange* r : {&dc->k_vmm, &dc->v_vmm}) {
+                        for (int64_t c = r->chunks() - 1; c >= keep; --c) {
+                            uint64_t h = r->unmap(c);
+                            if (h != 0) freed.push_back(h);
+                        }
+                    }
+                    dc->ring_lo = dc->ring_hi = 0;
+                } else {
+                    shrink_one(dc->k_vmm, kv_row_b);
+                    shrink_one(dc->v_vmm, kv_row_b);
+                }
                 shrink_one(dc->idx_vmm, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16));
             }
             g.kv_mapped_tokens = init_tok;
             if (!freed.empty() && g.elastic_exp_vmm.chunks() > 0) {
-                size_t fi = 0;
-                const int64_t cur_mapped = g.elastic_exp_vmm.mapped_prefix();
-                const int64_t want = std::min<int64_t>(g.elastic_exp_vmm.chunks(), cur_mapped + (int64_t)freed.size());
-                g.elastic_exp_vmm.map_range(cur_mapped, want, [&]() -> uint64_t {
-                    return (fi < freed.size()) ? freed[fi++] : 0;
-                });
-                for (; fi < freed.size(); ++fi) nc_vmm_chunk_free(freed[fi]);
+                size_t fi = 0, back = 0;
+                for (; fi < freed.size(); ++fi) {
+                    const int r = return_expert_chunk(g, freed[fi]);
+                    if (r == 0) break;
+                    if (r > 0) ++back;
+                }
+                for (size_t k = fi; k < freed.size(); ++k) nc_vmm_chunk_free(freed[k]);
                 sync_elastic_moe_slots(g);
-                stats.elastic_returns += (uint64_t)fi;
+                stats.elastic_returns += (uint64_t)back;
             } else {
                 for (uint64_t h : freed) nc_vmm_chunk_free(h);
             }
@@ -2250,6 +2538,65 @@ struct NcEngine::Impl {
         return true;
     }
 
+    // staged KV: copy rows [p0, p1) between the VRAM ring and the host blocks (pieces split at the ring's wrap and at
+    // block boundaries), in g.stream order
+    static void staged_copy(DsaCache& c, int p0, int p1, bool to_host, cudaStream_t stream) {
+        const int mask = c.ring_cap - 1;
+        uint8_t* rk = static_cast<uint8_t*>(c.k_cache);
+        uint8_t* rv = static_cast<uint8_t*>(c.v_cache);
+        for (int p = p0; p < p1;) {
+            const int slot = p & mask;
+            const int b = p >> kStageBlkShift;
+            const int off = p & (kStageBlk - 1);
+            const int n = std::min({p1 - p, c.ring_cap - slot, kStageBlk - off});
+            const size_t nb = (size_t)n * c.row_b;
+            uint8_t* hk = c.host_k[(size_t)b] + (size_t)off * c.row_b;
+            uint8_t* hv = c.host_v[(size_t)b] + (size_t)off * c.row_b;
+            uint8_t* gk = rk + (size_t)slot * c.row_b;
+            uint8_t* gv = rv + (size_t)slot * c.row_b;
+            if (to_host) {
+                cudaMemcpyAsync(hk, gk, nb, cudaMemcpyDeviceToHost, stream);
+                cudaMemcpyAsync(hv, gv, nb, cudaMemcpyDeviceToHost, stream);
+            } else {
+                cudaMemcpyAsync(gk, hk, nb, cudaMemcpyHostToDevice, stream);
+                cudaMemcpyAsync(gv, hv, nb, cudaMemcpyHostToDevice, stream);
+            }
+            p += n;
+        }
+    }
+
+    // staged KV prefill: copy host rows [0, split) of cache c to the staging buffers on stage_stream, once the last
+    // staged attention that read them has run (stage_free_ev); stage_ready_ev marks the copy done
+    static void issue_stage_copy(GpuCtx& g, const DsaCache& c, int split) {
+        if (g.stage_used) cudaStreamWaitEvent(g.stage_stream, g.stage_free_ev, 0);
+        const int nblk = (split + kStageBlk - 1) / kStageBlk;
+        for (int b = 0; b < nblk; ++b) {
+            const int n = std::min(kStageBlk, split - b * kStageBlk);
+            const size_t off = (size_t)b * kStageBlk * c.row_b;
+            cudaMemcpyAsync(g.stage_k + off, c.host_k[(size_t)b], (size_t)n * c.row_b, cudaMemcpyHostToDevice, g.stage_stream);
+            cudaMemcpyAsync(g.stage_v + off, c.host_v[(size_t)b], (size_t)n * c.row_b, cudaMemcpyHostToDevice, g.stage_stream);
+        }
+        cudaEventRecord(g.stage_ready_ev, g.stage_stream);
+        g.stage_pref_dc = &c;
+        g.stage_pref_split = split;
+    }
+
+    // staged KV, before a forward writes rows [P, P + T): the reads need rows [max(0, P + T - cap), P) in the ring.
+    // Rows >= P are rewritten (a rollback or a reused prefix), so the ring is valid at most up to P; whatever of the
+    // needed range the ring does not hold (after a shrink, or a rollback past a wrap) comes back from the host copy.
+    static void staged_prepare(GpuCtx& g, DsaCache& c, int P, int T) {
+        const int need_lo = std::max(0, P + T - c.ring_cap);
+        c.ring_hi = std::min(c.ring_hi, P);
+        c.ring_lo = std::min(c.ring_lo, c.ring_hi);
+        if (need_lo >= P) return;
+        if (c.ring_lo >= c.ring_hi || c.ring_hi <= need_lo || c.ring_lo >= P) {
+            staged_copy(c, need_lo, P, false, g.stream);
+        } else {
+            if (c.ring_lo > need_lo) staged_copy(c, need_lo, c.ring_lo, false, g.stream);
+            if (c.ring_hi < P) staged_copy(c, c.ring_hi, P, false, g.stream);
+        }
+    }
+
     void run_dsa_mixer(GpuCtx& g, const DsaWeights& d, DsaCache& c, const NcConfig& cfg,
                        const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int pos_start, int T,
                        const uint8_t* x_q8_pre = nullptr) {
@@ -2304,7 +2651,29 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, x_in, d.idx_wk, g.d_idx_k, T, g.d_fp8_deq, g.stream, x_q8, g.d_act_q8, g.fp8_deq_elems);
         }
 
-        nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
+        if (c.staged) {
+            // a ring slot is rewritten only after its previous row reached the host copy
+            if (c.wt_n > 0) cudaStreamWaitEvent(g.stream, c.wt_ev[(c.wt_n - 1) & 1], 0);
+            staged_prepare(g, c, pos_start, T);
+            const int mask = c.ring_cap - 1;
+            for (int p0 = pos_start; p0 < pos_start + T;) {   // into the ring, split at its wrap
+                const int slot = p0 & mask;
+                const int n = std::min(pos_start + T - p0, c.ring_cap - slot);
+                nc_kv_cache_append(p_k + (size_t)(p0 - pos_start) * kv_dim, p_v + (size_t)(p0 - pos_start) * kv_dim,
+                                   c.k_cache, c.v_cache, slot, n, cfg.head_dim, g.stream, c.kv_type);
+                p0 += n;
+            }
+            // write-through to the host copy, on stage_stream
+            cudaEventRecord(g.stage_app_ev, g.stream);
+            cudaStreamWaitEvent(g.stage_stream, g.stage_app_ev, 0);
+            staged_copy(c, pos_start, pos_start + T, true, g.stage_stream);
+            cudaEventRecord(c.wt_ev[c.wt_n & 1], g.stage_stream);
+            ++c.wt_n;
+            c.ring_lo = std::max(0, pos_start + T - c.ring_cap);
+            c.ring_hi = pos_start + T;
+        } else {
+            nc_kv_cache_append(p_k, p_v, c.k_cache, c.v_cache, pos_start, T, cfg.head_dim, g.stream, c.kv_type);
+        }
         nc_layernorm_bf16(p_ik, d.idx_k_norm_w, d.idx_k_norm_b, g.d_idx_kn, T, idx_k_dim, cfg.dsa_norm_eps, g.stream);
         nc_idx_k_cache_append(g.d_idx_kn, c.idx_k_cache, pos_start, T, idx_k_dim, g.stream);
 
@@ -2325,7 +2694,8 @@ struct NcEngine::Impl {
                                     g.d_idx_scores,
                                     g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
                                     pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
-                                    g.stream, g.d_idx_topk_scratch, g.sm_version >= 80);
+                                    g.stream, g.d_idx_topk_scratch, g.sm_version >= 80,
+                                    g.idx_topk_scratch_rs);
             }
             sparse_ptr = g.d_idx_topk;
         }
@@ -2333,10 +2703,63 @@ struct NcEngine::Impl {
         const int mqa_max_kv = sparse_ptr ? cfg.dsa_topk : (pos_start + T);
         const bool mqa_uses_merge = (cfg.head_dim != 256 || (cfg.n_heads & 15) != 0) || (T == 1 && mqa_max_kv >= 512);
         uint8_t* wo_q8 = (T == 1 && mqa_uses_merge && nc_qtype_is_kquant(d.wo.qtype)) ? g.d_act_q8 : nullptr;
-        nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
-                         g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
-                         pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
-                         g.sm_version >= 80);
+        if (c.staged) {
+            NcKvStaged st;
+            st.ring_k = c.k_cache;
+            st.ring_v = c.v_cache;
+            st.ring_mask = c.ring_cap - 1;
+            st.split = c.ring_lo;
+            st.blk_shift = kStageBlkShift;
+            const int nblk = (st.split + kStageBlk - 1) / kStageBlk;
+            const bool use_stage = st.split > 0 && T >= kStageMinT && g.stage_tokens >= st.split;
+            if (use_stage) {
+                // prefill: the old rows are copied to VRAM once per layer and chunk (each is read by many queries),
+                // usually already prefetched while the layers before ran (see below)
+                if (g.stage_pref_dc != &c || g.stage_pref_split != st.split) issue_stage_copy(g, c, st.split);
+                for (int b = 0; b < nblk; ++b) {
+                    const size_t off = (size_t)b * kStageBlk * c.row_b;
+                    st.old_k[b] = g.stage_k + off;
+                    st.old_v[b] = g.stage_v + off;
+                }
+                cudaStreamWaitEvent(g.stream, g.stage_ready_ev, 0);
+            } else if (st.split > 0) {
+                // decode: the GPU reads rows < split from the host copy over PCIe; they were written before the
+                // latest write-through (which covers this forward's rows)
+                if (c.wt_n >= 2) cudaStreamWaitEvent(g.stream, c.wt_ev[(c.wt_n - 2) & 1], 0);
+                for (int b = 0; b < nblk; ++b) {
+                    st.old_k[b] = c.dhost_k[(size_t)b];
+                    st.old_v[b] = c.dhost_v[(size_t)b];
+                }
+            }
+            nc_mqa_attention_staged(p_q, st, sparse_ptr, cfg.dsa_topk, g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
+                                    pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type);
+            if (use_stage) {
+                cudaEventRecord(g.stage_free_ev, g.stream);
+                g.stage_used = true;
+                // prefetch the next staged layer's rows (the same range in this forward; for the last layer, the
+                // first layer's range of a next chunk of the same length). A wrong guess is copied again.
+                const DsaCache* next = nullptr;
+                int next_split = st.split;
+                for (size_t k = 0; k < g.staged_dsas.size(); ++k) {
+                    if (g.staged_dsas[k] != &c) continue;
+                    if (k + 1 < g.staged_dsas.size()) {
+                        next = g.staged_dsas[k + 1];
+                    } else {
+                        next = g.staged_dsas[0];
+                        next_split = std::max(0, pos_start + 2 * T - c.ring_cap);
+                    }
+                    break;
+                }
+                if (next != nullptr && next_split > 0 && next_split <= g.stage_tokens &&
+                    (int64_t)next->host_k.size() * kStageBlk >= next_split && next_split <= next->ring_hi)
+                    issue_stage_copy(g, *next, next_split);
+            }
+        } else {
+            nc_mqa_attention(p_q, c.k_cache, c.v_cache, sparse_ptr, cfg.dsa_topk,
+                             g.d_dsa_o, g.d_attn_split_o, g.d_attn_split_ml,
+                             pos_start, T, cfg.n_heads, cfg.head_dim, g.stream, wo_q8, c.kv_type,
+                             g.sm_version >= 80);
+        }
         nc_linear(g.cublas, g.d_dsa_o, d.wo, x_out, T, g.d_fp8_deq, g.stream, wo_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
@@ -3889,8 +4312,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_idx_w         = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * cfg_.dsa_n_heads, err))) return false;
         const size_t idx_tile_rows = (size_t)std::min(Tmax, GpuCtx::IDX_TILE);
         if (!(g.d_idx_scores       = g.dev_alloc<float>(idx_tile_rows * (size_t)opts.max_ctx, err))) return false;
-        const size_t topk_scratch_words = (size_t)NC_DSA_TOPK_ROWS * ((size_t)2052 + (size_t)opts.max_ctx);
+        const size_t topk_scratch_words = (size_t)NC_DSA_TOPK_ROWS * nc_dsa_topk_scratch_row_words(opts.max_ctx);
         if (!(g.d_idx_topk_scratch = g.dev_alloc<uint32_t>(topk_scratch_words, err))) return false;
+        g.idx_topk_scratch_rs = nc_dsa_topk_scratch_row_words(opts.max_ctx);
         NC_CUDA_CHECK(cudaMemset(g.d_idx_topk_scratch, 0, topk_scratch_words * sizeof(uint32_t)));
         if (!(g.d_idx_topk         = g.dev_alloc<int32_t>((size_t)Tmax * cfg_.dsa_topk, err))) return false;
         const size_t max_split_slots = std::max<size_t>((size_t)Tmax, 64u);
@@ -4376,13 +4800,34 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             slots_per_layer = std::min(slots_per_layer, cfg_.num_experts);
         }
         if (opts.elastic && !gpu_moes.empty() && slots_per_layer > 0) {
+            const size_t gran = (size_t)nc_vmm_granularity(g.dev_id);
+            // each layer starts on a chunk boundary (costs < 1 chunk per layer), so one layer's slots can shrink alone
+            size_t sum_layer_b = 0;
+            for (auto& pr : gpu_moes) {
+                const size_t lb = (size_t)slots_per_layer * pr.first->eb.total();
+                sum_layer_b += (lb + gran - 1) / gran * gran;
+            }
+            while (slots_per_layer > 0 && sum_layer_b > avail_b) {
+                // the rounding must not push the pool past the room the slot count was computed from
+                --slots_per_layer;
+                sum_layer_b = 0;
+                for (auto& pr : gpu_moes) {
+                    const size_t lb = (size_t)slots_per_layer * pr.first->eb.total();
+                    sum_layer_b += (lb + gran - 1) / gran * gran;
+                }
+            }
             size_t total_exp_bytes = 0;
             for (auto& pr : gpu_moes) {
                 MoeLayerWeights* mp = pr.first;
+                const size_t lb = (size_t)slots_per_layer * mp->eb.total();
+                const int64_t nch = (int64_t)((lb + gran - 1) / gran);
                 g.elastic_moes.push_back(mp);
                 g.elastic_moe_off.push_back(total_exp_bytes);
                 g.elastic_moe_max_slots.push_back(slots_per_layer);
-                total_exp_bytes += (size_t)slots_per_layer * mp->eb.total();
+                g.elastic_moe_c0.push_back((int64_t)(total_exp_bytes / gran));
+                g.elastic_moe_nch.push_back(nch);
+                g.elastic_moe_mapped.push_back(nch);
+                total_exp_bytes += (size_t)nch * gran;
             }
             if (!g.elastic_exp_vmm.reserve(g.dev_id, total_exp_bytes) ||
                 !g.elastic_exp_vmm.map_range(0, g.elastic_exp_vmm.chunks(), [&]() {
@@ -4579,6 +5024,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      total_vram_exp + total_peer_exp, total_moe_exp,
                      100.0 * (total_vram_exp + total_peer_exp) / total_moe_exp,
                      total_peer_exp, placement_.expert_ram_gib);
+        for (auto& g : impl_->gpus) {
+            if (g.staged_dsas.empty()) continue;
+            size_t host_b = 0;
+            for (DsaCache* dc : g.staged_dsas) host_b += 2 * dc->host_k.size() * (size_t)kStageBlk * dc->row_b;
+            std::fprintf(stderr, "[nc]   Staged KV (GPU %d): %d-token VRAM ring per layer, pinned host copy %.2f GiB\n",
+                         g.dev_id, g.staged_dsas[0]->ring_cap, (double)host_b / (1024.0 * 1024.0 * 1024.0));
+        }
     }
     return true;
 }
@@ -4923,7 +5375,7 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     int done = 0;
     while (done < T) {
         int chunk = std::min(T - done, opts_.max_chunk);
-        if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, cfg_, opts_, stats_, err)) return false;
+        if (!impl_->ensure_kv_mapped(cur_pos_ + chunk, chunk, cfg_, opts_, stats_, err)) return false;
         bool is_last_chunk = (done + chunk == T);
         const int H = cfg_.dim;
         const int R = cfg_.num_residuals;
@@ -5239,7 +5691,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
         }
         // 1. Draft `req_depth` tokens sequentially using 1-layer MTP head
         const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos_, m.pos) + req_depth + 1);
-        if (!impl_->ensure_kv_mapped(need_mtp_kv, cfg_, opts_, stats_, err)) return false;
+        if (!impl_->ensure_kv_mapped(need_mtp_kv, 1, cfg_, opts_, stats_, err)) return false;
         draft_ids.reserve((size_t)req_depth);
         int cur_tok = last_token;
         __nv_bfloat16* cur_h = gl.d_saved_last_h;

@@ -252,17 +252,40 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
 
-constexpr int NC_DSA_TOPK_ROWS = 6;   // query rows the multi-block decode top-k takes (topk_scratch rows)
+// query rows the multi-block top-k takes (topk_scratch rows): decode, MTP verify and prefill tiles (GpuCtx::IDX_TILE).
+// One block per row (k_dsa_radix_topk, 6 passes over the scores, 32 blocks per tile) took 33 % of a 490K-token prefill.
+constexpr int NC_DSA_TOPK_ROWS = 32;
+// Words per query row of the multi-block top-k scratch (histogram, meta, candidates) for contexts up to max_ctx. The row
+// stride must not change between calls: k_dsa_find_bin11 clears only the histogram it read, so a row placed elsewhere
+// in the next call (the stride used to be 2052 + max_kv) counted the last call's meta and candidates as histogram.
+inline size_t nc_dsa_topk_scratch_row_words(int max_ctx) { return (size_t)2052 + (((size_t)max_ctx + 3) & ~(size_t)3); }
+// topk_scratch: NC_DSA_TOPK_ROWS rows of topk_scratch_rs words (nc_dsa_topk_scratch_row_words), zeroed once
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false);
+                         bool use_tc = false, size_t topk_scratch_rs = 0);
 
-// Q8_0 KV attention kernel choice (see nc_kernels.cu); default on, NC_KV8_DQ=0 turns it off.
-void nc_set_kv8_dq(int on);
-bool nc_kv8_dq_enabled();
+// Staged DSA KV (--kv-vram-tokens): rows >= split are in a VRAM ring (slot = pos & ring_mask); older rows are in blocks
+// of 1 << blk_shift rows (old_k / old_v: device pointers to pinned host memory, or to a VRAM staging copy).
+constexpr int NC_KV_MAX_BLK = 32;
+struct NcKvStaged {
+    const void* ring_k = nullptr;
+    const void* ring_v = nullptr;
+    int ring_mask = 0;
+    int split = 0;
+    int blk_shift = 16;
+    const void* old_k[NC_KV_MAX_BLK] = {};
+    const void* old_v[NC_KV_MAX_BLK] = {};
+};
+// head_dim 256 and n_heads % 16 == 0 only (returns false otherwise); same numerics as nc_mqa_attention's mqa16 path
+bool nc_mqa_attention_staged(const __nv_bfloat16* q, const NcKvStaged& st,
+                             const int32_t* sparse_idx, int topk,
+                             __nv_bfloat16* out,
+                             float* split_out_scratch, float* split_ml_scratch,
+                             int pos_start, int T, int n_heads, int head_dim,
+                             cudaStream_t stream, uint8_t* out_act_q8, NcKvType kv_type);
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,

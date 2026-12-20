@@ -62,6 +62,9 @@ struct NcEngineOpts {
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
+    // --kv-vram-tokens N: keep the K/V rows of only the newest N positions (rounded up to a power of two, at least 16K)
+    // in VRAM, all of them in pinned host RAM; 0 = every row in VRAM (the indexer keys always are)
+    int kv_vram_tokens = 0;
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_only;              // --dump-only a,b: with --dump-taps, write only these taps (nc_taps.hpp)
