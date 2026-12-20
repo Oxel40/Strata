@@ -919,3 +919,4 @@ so the scale can be recomputed from the BF16 weights.
     646 / 45.2; decode moves with the MTP acceptance, 45-57 % in these runs.) 490K prefill profile now (8-bit,
     `rocprofv3`, 361.8 s of GPU time): indexer scores 24.3 % (the O(n²) part), dense GEMMs 17.4 + 3.2 + 1.7 %,
     attention 13.3 %, MoE 18.0 %, GDP 8.2 %, top-k 4 %.
+    Decided (2026-12-20): `nano-serve.sh` runs `--kv q8_0 --ctx 1048576 --kv-vram-tokens 131072`.
