@@ -919,7 +919,8 @@ so the scale can be recomputed from the BF16 weights.
     646 / 45.2; decode moves with the MTP acceptance, 45-57 % in these runs.) 490K prefill profile now (8-bit,
     `rocprofv3`, 361.8 s of GPU time): indexer scores 24.3 % (the O(n²) part), dense GEMMs 17.4 + 3.2 + 1.7 %,
     attention 13.3 %, MoE 18.0 %, GDP 8.2 %, top-k 4 %.
-    Decided (2026-12-20): `nano-serve.sh` runs `--kv q8_0 --ctx 1048576 --kv-vram-tokens 131072`.
+    Decided (2026-12-20): `nano-serve.sh` runs `--kv q8_0 --ctx 1048576` (first with `--kv-vram-tokens 131072`; dropped
+    after the decode check below).
     Context sweep with the serve default (2026-12-20, one server per column, warmed, 1 run per cell; `1m` cell = 3.15M
     chars, reading on into llama.cpp `src/models/`): prefill / decode tok/s, VRAM hit rate, expert slots per MoE layer
     during the prefill (88 at load); staged / unstaged (`--kv-vram-tokens 0`): 62,874 tokens 1,691 / 62.0, 57 %, 84 |
@@ -927,3 +928,7 @@ so the scale can be recomputed from the BF16 weights.
     1,498 / 62.3, 55 %, 70; 490,121 1,285 / 54.5, 57 %, 69 | 1,289 / 49.2, 53 %, 53; 787,062 1,112 / 47.9, 51 %, 60 |
     1,116 / 47.8, 30 %, 30; 986,130 1,010 / 45.5, 49 %, 54 | 1,019 / 45.8, 21 %, 15. Engine RSS 52.9 / 48.1 GiB (system
     used 56.0 / 51.1 GiB of 61); VRAM always full (15.8 GiB, the experts take what KV leaves).
+    Decode check without MTP (CLI, 492,834-token prompt, 300 tokens, serve config, `NC_STEP_PROF=1`), staged 131,072 /
+    unstaged: 54.07 / 54.05 tok/s; VRAM hits 79.6 / 74.8 % (with promotion); per 4,000 MoE layers wall 2.64 / 2.64 s,
+    router wait (GPU behind) 1.54 / 1.45 s, CPU expert wait 0.48 / 0.61 s. Staging saves CPU-expert time and costs the
+    same in GPU time (old rows read over PCIe); decode at 490K is GPU-bound. Staged KV stays an option, off by default.

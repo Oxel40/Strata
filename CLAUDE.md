@@ -136,7 +136,7 @@ $B/llamacpp_ids $N/tiny-a-gguf/tiny-a-bf16.gguf 1,17,256 $N/dumps/x/llama 8     
 N=/run/media/erik/7092D9D692D9A0C0/strata-nano; B=/home/erik/Documents/gits/Strata/nano-builds
 HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf \
   --mtp-dir $N/official --mtp-depth 2 --chunk 4096 --mtp-draft-vocab 32768 --mtp-draft-ids $N/quant/draft-ids.txt \
-  --port 8091 --host 127.0.0.1 --ctx 1048576 --elastic 1 --kv q8_0 --kv-vram-tokens 131072
+  --port 8091 --host 127.0.0.1 --ctx 1048576 --elastic 1 --kv q8_0
 ```
 
 - The default weights are **MXQ8** (53.39 GB): the official MXFP4 experts untouched and every non-expert matrix Q8_0
@@ -174,7 +174,8 @@ HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf
   from the 28 MoE layers (back on reset), so a large `--ctx` costs nothing until it is used (89 slots per MoE layer at
   load). KV is 11.25 KiB per token with BF16, 7.0 KiB with `--kv q8_0` (8-bit K/V; the indexer keys stay BF16). BF16
   KV fills the card at about 720K tokens, 8-bit at about 1M.
-- 8-bit KV with staged KV at 1M context is the default of `nano-serve.sh` (decided 2026-12-20, decision 22).
+- 8-bit KV at 1M context is the default of `nano-serve.sh` (decision 22). Staged KV gave no speed: at 490K without
+  MTP decode is 54.1 tok/s either way (fewer CPU-expert waits, but the GPU reads old rows over PCIe), so it is off.
 - Staged KV, `--kv-vram-tokens N` (off in the engine by default): the K/V rows of the newest N positions stay in VRAM, all rows are
   also in pinned RAM (allocated at load: 4.78 GiB at `--ctx 1048576` with 8-bit KV, 9.00 GiB with BF16; count it in
   `free -g`). A prefill copies the older rows in per chunk, decode reads them over PCIe. It frees VRAM for expert
