@@ -186,6 +186,11 @@ HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf
   (8-bit), 1,112 / 48.1 (BF16). The first request after a load pays a one-time stall of 0.5-1.6 s in its first
   prefill chunk: warm up before timing.
 - Long prompts on the CLI: `--ids @FILE` reads the ids from a file (an argv string is limited to 128 KiB).
+- Decode at long context (PLAN.md decision 23): `NC_FAKE_CTX=N` (CLI, timing only) repeats the prompt's KV rows up to
+  N and decodes from there, so a 490K decode can be profiled without its 6-minute prefill. The MTP verify scores its
+  rows in one pass over the indexer keys (`NC_IDX_ROWS=0`: the old one-row scorer): 490K, MTP, 34.6 -> 31.6 ms per
+  step. `--idx-kv q8` (off by default) stores the indexer keys in 8 bits (132 instead of 256 bytes per token): 490K
+  decode 54.1 -> 56.9 tok/s without MTP, 30.0 ms per MTP step; quality within run noise (`dumps/q18`).
 - **Dumps of the long prompt (2,600 tokens) are about 13 GB per directory** (engine and each reference): about 41 GB for
   one forced-routing check. Check `df -h` first (the partition filled up on 2026-12-19) and delete the raw taps after
   the compare, keeping `compare.txt` and the logs.

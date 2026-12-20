@@ -932,3 +932,29 @@ so the scale can be recomputed from the BF16 weights.
     unstaged: 54.07 / 54.05 tok/s; VRAM hits 79.6 / 74.8 % (with promotion); per 4,000 MoE layers wall 2.64 / 2.64 s,
     router wait (GPU behind) 1.54 / 1.45 s, CPU expert wait 0.48 / 0.61 s. Staging saves CPU-expert time and costs the
     same in GPU time (old rows read over PCIe); decode at 490K is GPU-bound. Staged KV stays an option, off by default.
+23. Decode at long context (2026-12-20, commit `17d038c3c`). RX 7800 XT / 7700X / 64 GB, MXQ8, 8-bit KV, factory
+    paused. `NC_FAKE_CTX=N` (CLI, timing only) repeats the prompt's KV rows up to N and decodes from there: at 492,834
+    without MTP 54.16 tok/s against 54.05 for the real prompt, so decode can be profiled without a 6-minute prefill.
+    Kernel trace of that decode (`rocprofv3`, per token, without MTP): dense Q8_0 GEMVs 8.2 ms (52 % of GPU time,
+    560-580 GB/s of about 624), indexer scores 1.9 ms (one read of all keys per row, 540 GB/s), GPU experts 1.6 ms,
+    GPU idle 26 % (waiting for the CPU experts). Every kernel costs about 3.3 µs back to back on one stream (measured
+    without the profiler; a HIP graph 2.9 µs; no ROCm setting changed it): about 750 kernels per token. In the DSA
+    layers the GPU work after the router (indexer, top-k, attention, shared and GPU experts) is longer than the CPU
+    experts, so the indexer is on the critical path and grows with the context.
+    - The decode scorer (`k_dsa_indexer_scores_dec`, 1-15 rows) walks many keys per block with the query rows in
+      registers, so an MTP verify (3 rows) reads the keys once, not 3 times. Scores bit-identical to the old kernel
+      (unit test). 490K keys: 1 row 0.236 ms (unchanged), 3 rows 0.70 -> 0.34 ms. `NC_IDX_ROWS=0` switches back.
+      Real 492,834-token prompt, MTP, 300 tokens: 34.60 -> 31.62 ms per MTP step (72.6 -> 76.8 tok/s).
+    - `--idx-kv q8` (default bf16): indexer keys as 128 int8 + an fp32 scale per token (132 instead of 256 bytes, in
+      groups of 32 tokens, `nc_idx_q8.cuh`), the query rows quantized per head the same way, exact int32 dot products
+      (dp4a in decode, iu8 WMMA in prefill), so prefill and decode give the same scores (bit-exact against a host
+      integer reference). Mistral serves the indexer in FP8 E4M3 (`fp8_indexer`, vLLM `indexer.py`), which is
+      coarser. 490K keys: 1 row 0.236 -> 0.086 ms, 3 rows 0.349 -> 0.174 ms, prefill tiles 1.2x. Fake 490K: decode
+      without MTP 54.1 -> 56.9 tok/s, MTP 31.6 -> 30.0 ms per step. Frees 1.1 KiB of VRAM per token for expert slots.
+      Quality (`dumps/q18`, prompt set sha `c27a62769eaec7cb`, against the q7 fp32 reference; 2 runs q8 / 1 run bf16
+      of the same build): mean KL 0.00312 / 0.00200 / 0.00213 (floor 0.00185; the band of earlier 8-bit KV runs
+      0.00211-0.00309), p99 0.0206 / 0.0158 / 0.0189, top-1 98.17 / 98.28 / 98.64 %; `long` (the only segment past
+      2,048 tokens, where the indexer is used) 0.00132 / 0.00134 / 0.00130 (floor 0.00133). The spread is the known
+      `toolcall` swing (0.024-0.061; under 2,048 tokens, the indexer is not used there). 120,898 tokens (sha
+      `f0c4973c5427b031`, against BF16-KV run 1 of `dumps/q15`): KL 0.00066, top-1 99.49 % (8-bit KV with BF16
+      indexer keys 0.00065 / 99.50 %, BF16 run 2 0.00061). No per-tap check yet.
