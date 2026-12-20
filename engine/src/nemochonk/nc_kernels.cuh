@@ -249,8 +249,18 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
                         int pos_start, int T, int head_dim, cudaStream_t stream,
                         NcKvType kv_type = NcKvType::BF16);
 
+// --idx-kv q8: 8-bit indexer keys, 128 int8 values + an fp32 scale per token, in groups of 32 tokens (32 x 128 value
+// bytes, then 32 scales; nc_idx_q8.cuh). Needs idx_dim 128 and at most 4 indexer heads.
+constexpr int NC_IDXQ8_GROUP = 32;
+constexpr size_t NC_IDXQ8_GROUP_BYTES = (size_t)NC_IDXQ8_GROUP * (128 + 4);
+inline size_t nc_idx_cache_bytes(int64_t tokens, bool q8, int idx_dim) {
+    return q8 ? (size_t)((tokens + NC_IDXQ8_GROUP - 1) / NC_IDXQ8_GROUP) * NC_IDXQ8_GROUP_BYTES
+              : (size_t)tokens * (size_t)idx_dim * 2u;
+}
+
+// idx_q8: idx_k_cache holds 8-bit keys (the caller's pointer is the cache's bytes)
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
-                           int pos_start, int T, int idx_dim, cudaStream_t stream);
+                           int pos_start, int T, int idx_dim, cudaStream_t stream, bool idx_q8 = false);
 
 // query rows the multi-block top-k takes (topk_scratch rows): decode, MTP verify and prefill tiles (GpuCtx::IDX_TILE).
 // One block per row (k_dsa_radix_topk, 6 passes over the scores, 32 blocks per tile) took 33 % of a 490K-token prefill.
@@ -260,12 +270,25 @@ constexpr int NC_DSA_TOPK_ROWS = 32;
 // in the next call (the stride used to be 2052 + max_kv) counted the last call's meta and candidates as histogram.
 inline size_t nc_dsa_topk_scratch_row_words(int max_ctx) { return (size_t)2052 + (((size_t)max_ctx + 3) & ~(size_t)3); }
 // topk_scratch: NC_DSA_TOPK_ROWS rows of topk_scratch_rs words (nc_dsa_topk_scratch_row_words), zeroed once
+// The indexer scores alone (what nc_dsa_indexer_topk computes before its top-k), into scores with stride pos_start + T.
+void nc_dsa_indexer_scores(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                           const __nv_bfloat16* idx_k_cache, float* scores,
+                           int pos_start, int T, int idx_heads, int idx_dim, cudaStream_t stream = 0, bool use_tc = false,
+                           bool idx_q8 = false);
+// Unit-test reference: the one-row decode scorer for T rows (each row read over all keys).
+void nc_dsa_indexer_scores_vec_ref(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                                   const __nv_bfloat16* idx_k_cache, float* scores, int pos_start, int T,
+                                   int idx_heads, int idx_dim, cudaStream_t stream = 0);
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false, size_t topk_scratch_rs = 0);
+                         bool use_tc = false, size_t topk_scratch_rs = 0, bool idx_q8 = false);
+// The WMMA prefill scorer for 8-bit keys (gfx11, T >= 16; false where it does not apply), in nc_kquant_kernels.cu
+bool nc_dsa_indexer_scores_wmma_q8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const uint8_t* idx_k_cache,
+                                   float* scores, int pos_start, int T, int score_stride, int idx_heads, float w_scale,
+                                   cudaStream_t stream);
 
 // Staged DSA KV (--kv-vram-tokens): rows >= split are in a VRAM ring (slot = pos & ring_mask); older rows are in blocks
 // of 1 << blk_shift rows (old_k / old_v: device pointers to pinned host memory, or to a VRAM staging copy).

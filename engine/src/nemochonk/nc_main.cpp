@@ -126,6 +126,8 @@ void print_usage() {
         "                         of them in pinned RAM (allocated at load); older rows are read over PCIe in decode and\n"
         "                         copied in per prefill chunk (default: 0, all in VRAM)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --idx-kv bf16|q8       DSA indexer key cache: bf16, or q8 (int8 + a scale per key, 132 instead of 256 bytes;\n"
+        "                         keys and query rows quantized per head, exact integer dot products) (default: bf16)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --stream-experts N     Prefill chunks of N+ tokens stream non-resident experts to the GPU (default: 32, the minimum; 0 = off)\n"
         "  --stream-ring MB       VRAM for the expert stream ring (default: 256)\n"
@@ -662,6 +664,16 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--idx-kv") {
+            std::string v = nx();
+            for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
+            if (v == "bf16") opts.idx_q8 = false;
+            else if (v == "q8" || v == "q8_0" || v == "int8") opts.idx_q8 = true;
+            else {
+                std::fprintf(stderr, "Unknown --idx-kv format '%s' (expected bf16 or q8)\n", v.c_str());
+                return 2;
+            }
+        }
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--stream-experts") opts.stream_min_chunk = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--stream-ring") opts.stream_ring_mb = std::max(0, std::atoi(nx().c_str()));
@@ -961,6 +973,16 @@ int main(int argc, char** argv) {
     }
 
     if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+
+    // NC_FAKE_CTX=N (timing only): decode as if the prompt were N tokens long, its KV rows repeated (no prefill cost)
+    if (const char* fc = std::getenv("NC_FAKE_CTX")) {
+        if (!eng.debug_tile_context(std::atoi(fc), err)) {
+            std::fprintf(stderr, "ERROR in NC_FAKE_CTX: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "[nc] NC_FAKE_CTX: decode from position %d (repeated KV rows; output is not meaningful)\n",
+                     eng.cur_pos());
+    }
 
     eng.reset_stats();
     auto t_tg0 = std::chrono::steady_clock::now();

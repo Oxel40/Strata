@@ -2292,6 +2292,177 @@ static bool test_dsa_topk_multiblock() {
     return ok;
 }
 
+// The decode scorer (k_dsa_indexer_scores_dec: 1..15 rows, decode and MTP verify) against the one-row kernel
+// k_dsa_indexer_scores_vec: the scores must be bit-identical (same arithmetic per row and key).
+static bool test_dsa_indexer_rows_parity() {
+    const int H = 4, D = 128, K = 2048;
+    std::mt19937 rng(4321);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const int Lmax = 300000;
+    std::vector<uint16_t> hk((size_t)(Lmax + 16) * D);
+    for (auto& v : hk) v = f32_to_bf16(dist(rng));
+    __nv_bfloat16* dk = nullptr;
+    cudaMalloc(&dk, hk.size() * 2);
+    cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    bool ok = true;
+    long long diff = 0, checked = 0;
+    struct C { int T, L; };
+    for (const C c : {C{1, 3000}, C{1, 30011}, C{1, 300000}, C{2, 30011}, C{3, 30011}, C{3, 299999}, C{4, 70001},
+                      C{5, 30011}, C{9, 30011}, C{15, 40000}}) {
+        const int T = c.T, kv_len = c.L, pos_start = kv_len - T;
+        std::vector<uint16_t> hq((size_t)T * H * D), hw((size_t)T * H);
+        for (auto& v : hq) v = f32_to_bf16(dist(rng));
+        for (auto& v : hw) v = f32_to_bf16(std::abs(dist(rng)) + 0.1f);
+        __nv_bfloat16 *dq, *dw;
+        float *d_sc, *d_ref;
+        int32_t* d_top;
+        cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2);
+        cudaMalloc(&d_sc, (size_t)T * kv_len * sizeof(float));
+        cudaMalloc(&d_ref, (size_t)T * kv_len * sizeof(float));
+        cudaMemset(d_sc, 0, (size_t)T * kv_len * sizeof(float));
+        cudaMemset(d_ref, 0, (size_t)T * kv_len * sizeof(float));
+        cudaMalloc(&d_top, (size_t)T * K * 4);
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+        nc_dsa_indexer_topk(dq, dw, dk, d_sc, d_top, pos_start, T, H, D, K, nullptr, nullptr, true);
+        nc_dsa_indexer_scores_vec_ref(dq, dw, dk, d_ref, pos_start, T, H, D);
+        cudaDeviceSynchronize();
+        std::vector<float> hs((size_t)T * kv_len), hr((size_t)T * kv_len);
+        cudaMemcpy(hs.data(), d_sc, hs.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hr.data(), d_ref, hr.size() * 4, cudaMemcpyDeviceToHost);
+        for (int t = 0; t < T; ++t) {
+            const int n = pos_start + t + 1;   // causal: row t scores keys 0..pos_start + t
+            for (int j = 0; j < n; ++j) {
+                diff += std::memcmp(&hr[(size_t)t * kv_len + j], &hs[(size_t)t * kv_len + j], 4) != 0;
+                ++checked;
+            }
+        }
+        cudaFree(dq); cudaFree(dw); cudaFree(d_sc); cudaFree(d_ref); cudaFree(d_top);
+    }
+    cudaFree(dk);
+    ok = diff == 0;
+    std::printf("[%s] DSA indexer decode scorer (1-15 rows) vs the one-row kernel (%lld scores): %lld differ\n",
+                ok ? "PASS" : "FAIL", checked, diff);
+    return ok;
+}
+
+// --idx-kv q8: the cache append, the decode scorer (1-15 rows) and the WMMA prefill scorer against a host reference
+// of the same integer arithmetic (bit-exact), and how many of the top-2048 keys differ from BF16 keys (reported).
+static bool test_dsa_indexer_q8() {
+    const int H = 4, D = 128, K = 2048, L = 70001;
+    std::mt19937 rng(9876);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> hk((size_t)L * D);
+    for (auto& v : hk) v = f32_to_bf16(nd(rng));
+    auto bf = [](uint16_t b) { uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f; };
+    auto quant = [&](const float* x, int n, std::vector<int>& q, float& scale) {
+        float amax = 0.0f;
+        for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        scale = amax * (1.0f / 127.0f);
+        q.resize((size_t)n);
+        for (int i = 0; i < n; ++i) q[(size_t)i] = std::max(-127, std::min(127, (int)std::nearbyint(x[i] * inv)));
+    };
+    // host keys
+    std::vector<int> kq((size_t)L * D);
+    std::vector<float> ks((size_t)L);
+    {
+        std::vector<float> row(D);
+        std::vector<int> q;
+        for (int j = 0; j < L; ++j) {
+            for (int d = 0; d < D; ++d) row[(size_t)d] = bf(hk[(size_t)j * D + d]);
+            quant(row.data(), D, q, ks[(size_t)j]);
+            std::copy(q.begin(), q.end(), kq.begin() + (size_t)j * D);
+        }
+    }
+    __nv_bfloat16* dk16 = nullptr;
+    uint8_t* dk8 = nullptr;
+    const size_t cbytes = nc_idx_cache_bytes(L, true, D);
+    cudaMalloc(&dk16, hk.size() * 2);
+    cudaMalloc(&dk8, cbytes);
+    cudaMemcpy(dk16, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+    // append in uneven pieces, like prefill chunks and decode steps
+    for (int p = 0; p < L;) {
+        const int n = std::min(L - p, (p % 3 == 0) ? 4096 : 1 + (p % 7));
+        nc_idx_k_cache_append(dk16 + (size_t)p * D, reinterpret_cast<__nv_bfloat16*>(dk8), p, n, D, 0, true);
+        p += n;
+    }
+    cudaDeviceSynchronize();
+    std::vector<uint8_t> hc(cbytes);
+    cudaMemcpy(hc.data(), dk8, cbytes, cudaMemcpyDeviceToHost);
+    long long app_bad = 0;
+    for (int j = 0; j < L; ++j) {
+        const size_t g0 = (size_t)(j / NC_IDXQ8_GROUP) * NC_IDXQ8_GROUP_BYTES;
+        const int8_t* v = reinterpret_cast<const int8_t*>(hc.data() + g0 + (size_t)(j % NC_IDXQ8_GROUP) * 128);
+        float sc;
+        std::memcpy(&sc, hc.data() + g0 + NC_IDXQ8_GROUP * 128 + (size_t)(j % NC_IDXQ8_GROUP) * 4, 4);
+        app_bad += std::memcmp(&sc, &ks[(size_t)j], 4) != 0;
+        for (int d = 0; d < D; ++d) app_bad += v[d] != kq[(size_t)j * D + d];
+    }
+    const float w_scale = 1.0f / sqrtf((float)(D * H));
+    long long diff = 0, checked = 0, topk_diff = 0, topk_n = 0;
+    struct C { int T, L; };
+    for (const C c : {C{1, 3001}, C{1, 70001}, C{2, 70001}, C{3, 70001}, C{4, 50000}, C{5, 40000}, C{15, 30011},
+                      C{16, 20000}, C{37, 70001}, C{64, 9000}, C{200, 70001}}) {
+        const int T = c.T, kv_len = c.L, pos_start = kv_len - T;
+        std::vector<uint16_t> hq((size_t)T * H * D), hw((size_t)T * H);
+        for (auto& v : hq) v = f32_to_bf16(nd(rng));
+        for (auto& v : hw) v = f32_to_bf16(std::abs(nd(rng)) + 0.1f);
+        __nv_bfloat16 *dq, *dw;
+        float *d_sc, *d_sc16;
+        int32_t *d_t8, *d_t16;
+        cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2);
+        cudaMalloc(&d_sc, (size_t)T * kv_len * 4); cudaMalloc(&d_sc16, (size_t)T * kv_len * 4);
+        cudaMalloc(&d_t8, (size_t)T * K * 4); cudaMalloc(&d_t16, (size_t)T * K * 4);
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+        nc_dsa_indexer_topk(dq, dw, reinterpret_cast<const __nv_bfloat16*>(dk8), d_sc, d_t8, pos_start, T, H, D, K,
+                            nullptr, nullptr, true, 0, true);
+        nc_dsa_indexer_topk(dq, dw, dk16, d_sc16, d_t16, pos_start, T, H, D, K, nullptr, nullptr, true, 0, false);
+        cudaDeviceSynchronize();
+        std::vector<float> hs((size_t)T * kv_len);
+        cudaMemcpy(hs.data(), d_sc, hs.size() * 4, cudaMemcpyDeviceToHost);
+        std::vector<int32_t> h8((size_t)T * K), h16((size_t)T * K);
+        cudaMemcpy(h8.data(), d_t8, h8.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h16.data(), d_t16, h16.size() * 4, cudaMemcpyDeviceToHost);
+        for (int t = 0; t < T; ++t) {
+            float qs[4], wv[4];
+            std::vector<int> qq[4];
+            for (int h = 0; h < H; ++h) {
+                float row[128];
+                for (int d = 0; d < D; ++d) row[d] = bf(hq[((size_t)t * H + h) * D + d]);
+                quant(row, D, qq[h], qs[h]);
+                wv[h] = bf(hw[(size_t)t * H + h]) * w_scale;
+            }
+            const int n = pos_start + t + 1;
+            for (int j = 0; j < n; j += (T > 16 ? 7 : 1)) {   // every key of the decode rows, a sample of the prefill rows
+                float total = 0.0f;
+                for (int h = 0; h < H; ++h) {
+                    int dot = 0;
+                    for (int d = 0; d < D; ++d) dot += qq[h][(size_t)d] * kq[(size_t)j * D + d];
+                    float sv = (float)dot * qs[h];
+                    sv = sv * ks[(size_t)j];
+                    total = std::fma(wv[h], std::max(0.0f, sv), total);
+                }
+                diff += std::memcmp(&total, &hs[(size_t)t * kv_len + j], 4) != 0;
+                ++checked;
+            }
+            if (n > K) {
+                std::set<int32_t> sa(h16.begin() + (size_t)t * K, h16.begin() + (size_t)(t + 1) * K);
+                for (int i = 0; i < K; ++i) topk_diff += !sa.count(h8[(size_t)t * K + i]);
+                topk_n += K;
+            }
+        }
+        cudaFree(dq); cudaFree(dw); cudaFree(d_sc); cudaFree(d_sc16); cudaFree(d_t8); cudaFree(d_t16);
+    }
+    cudaFree(dk16); cudaFree(dk8);
+    const bool ok = app_bad == 0 && diff == 0;
+    std::printf("[%s] DSA indexer 8-bit keys: append %lld wrong; decode + WMMA scorers vs host integer reference "
+                "(%lld scores): %lld differ; top-2048 vs BF16 keys (random data): %.2f%% of keys differ\n",
+                ok ? "PASS" : "FAIL", app_bad, checked, diff, 100.0 * (double)topk_diff / (double)std::max(1LL, topk_n));
+    return ok;
+}
+
 static bool test_dsa_indexer_tc_parity() {
     int cc_major = 0;
     cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
@@ -3345,6 +3516,8 @@ int main() {
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dsa_topk_multiblock();
+    ok &= test_dsa_indexer_rows_parity();
+    ok &= test_dsa_indexer_q8();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
     ok &= test_mtp_spec_sampling_single_step();

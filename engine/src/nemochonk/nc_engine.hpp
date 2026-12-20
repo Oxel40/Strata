@@ -66,6 +66,7 @@ struct NcEngineOpts {
     // in VRAM, all of them in pinned host RAM; 0 = every row in VRAM (the indexer keys always are)
     int kv_vram_tokens = 0;
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
+    bool idx_q8 = false;                // --idx-kv q8: 8-bit DSA indexer keys (int8 + scale per token)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_only;              // --dump-only a,b: with --dump-taps, write only these taps (nc_taps.hpp)
     int dump_rows = 0;                  // --dump-rows N: with --dump-taps, keep only the last N prompt positions (0 = all)
@@ -336,6 +337,9 @@ public:
     void reset_stats() { stats_.reset(); }
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
+    // Timing aid: fills positions [cur_pos, target_pos) with copies of the KV rows written so far and moves cur_pos
+    // there, so decode can be timed at a long context without its prefill (NC_FAKE_CTX in the CLI). Output is noise.
+    bool debug_tile_context(int target_pos, std::string& err);
 
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,

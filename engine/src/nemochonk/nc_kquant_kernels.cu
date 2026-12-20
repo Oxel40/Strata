@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_kquant_kernels.cu - Clean-room roofline CUDA DP4A K-quant (Q4_K/Q6_K/Q5_K/Q3_K/Q8_0/F16/F32)
 // dense GEMV, prefill dequant, and MoE batched/grouped kernels for Mistral 5 NemoChonk (sm_75..sm_120, 0 register spills).
 #include "nc_kernels.cuh"
+#include "nc_idx_q8.cuh"
 #include "nc_iq_tables.hpp"
 #include "strata/kernels/dp4a.hpp"
 
@@ -2425,6 +2426,104 @@ k_dsa_indexer_scores_wmma(const __nv_bfloat16* __restrict__ q_idx, const __nv_bf
     (void)idx_heads; (void)w_scale;
 #endif
 }
+
+// --idx-kv q8 prefill scorer: the BF16 kernel's tiling (64 query rows x 64 keys per block, 4 waves) with 8-bit keys
+// and query rows quantized per head while they are loaded (nc_idx_q8.cuh), integer WMMA (exact int32 dot products),
+// and the scales applied per element as in k_dsa_indexer_scores_dec_q8: the scores equal the decode scorer's.
+typedef int nc_wm_i4 __attribute__((ext_vector_type(4)));
+typedef int nc_wm_i8 __attribute__((ext_vector_type(8)));
+constexpr int NC_IDX8_RB = 128 + 16;   // bytes per LDS row (pad against bank conflicts)
+__global__ void __launch_bounds__(128)
+k_dsa_indexer_scores_wmma_q8(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
+                             const uint8_t* __restrict__ cache, float* __restrict__ scores,
+                             int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
+#if defined(NC_WM_DEVICE)
+    const int j0 = blockIdx.x * NC_IDX_TJ;
+    const int t0 = blockIdx.y * NC_IDX_TQ;
+    const int tc = min(NC_IDX_TQ, T - t0);
+    if (tc <= 0 || j0 > pos_start + t0 + tc - 1) return;
+    const int max_kv = pos_start + T;
+    const int jc = min(NC_IDX_TJ, max_kv - j0);
+    __shared__ alignas(16) uint8_t sK[NC_IDX_TJ][NC_IDX8_RB];
+    __shared__ alignas(16) uint8_t sQ[NC_IDX_TQ][NC_IDX8_RB];
+    __shared__ float sKs[NC_IDX_TJ];
+    __shared__ float sQs[NC_IDX_TQ];
+    __shared__ float sW[NC_IDX_TQ][8];
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, l16 = lane & 15;
+    for (int idx = tid; idx < NC_IDX_TJ * 8; idx += 128) {
+        const int r = idx >> 3, c = (idx & 7) * 16;
+        *reinterpret_cast<uint4*>(&sK[r][c]) = (r < jc)
+            ? __ldg(reinterpret_cast<const uint4*>(idxq8_row(cache, j0 + r) + c)) : make_uint4(0, 0, 0, 0);
+    }
+    if (tid < NC_IDX_TJ) sKs[tid] = (tid < jc) ? __ldg(reinterpret_cast<const float*>(cache + idxq8_scale_off(j0 + tid))) : 0.0f;
+    for (int idx = tid; idx < NC_IDX_TQ * idx_heads; idx += 128) {
+        const int r = idx / idx_heads, h = idx % idx_heads;
+        sW[r][h] = (r < tc) ? kq_bf16_to_f32(w_idx[(int64_t)(t0 + r) * idx_heads + h]) * w_scale : 0.0f;
+    }
+    nc_wm_f8 tot[4];
+    #pragma unroll
+    for (int kt = 0; kt < 4; ++kt) tot[kt] = nc_wm_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    for (int h = 0; h < idx_heads; ++h) {
+        __syncthreads();
+        // 16 threads per query row (lanes 0-15 / 16-31 of a wave), 8 values each: the row's amax over those 16 lanes
+        for (int idx = tid; idx < NC_IDX_TQ * 16; idx += 128) {
+            const int r = idx >> 4, c = (idx & 15) * 8;
+            const uint4 v = (r < tc)
+                ? __ldg(reinterpret_cast<const uint4*>(q_idx + ((int64_t)(t0 + r) * idx_heads + h) * 128 + c))
+                : make_uint4(0, 0, 0, 0);
+            const float2 p0 = idxq8_bf2(v.x), p1 = idxq8_bf2(v.y);
+            const float2 p2 = idxq8_bf2(v.z), p3 = idxq8_bf2(v.w);
+            float amax = fmaxf(fmaxf(fmaxf(fabsf(p0.x), fabsf(p0.y)), fmaxf(fabsf(p1.x), fabsf(p1.y))),
+                               fmaxf(fmaxf(fabsf(p2.x), fabsf(p2.y)), fmaxf(fabsf(p3.x), fabsf(p3.y))));
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+            float inv, scale;
+            idxq8_scales(amax, inv, scale);
+            uint2 packed;
+            packed.x = idxq8_pack4(p0.x, p0.y, p1.x, p1.y, inv);
+            packed.y = idxq8_pack4(p2.x, p2.y, p3.x, p3.y, inv);
+            *reinterpret_cast<uint2*>(&sQ[r][c]) = packed;
+            if ((idx & 15) == 0) sQs[r] = scale;
+        }
+        __syncthreads();
+        nc_wm_i8 acc[4];
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) acc[kt] = nc_wm_i8{0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            const nc_wm_i4 a = *reinterpret_cast<const nc_wm_i4*>(&sQ[16 * w + l16][16 * kk]);
+            #pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                const nc_wm_i4 b = *reinterpret_cast<const nc_wm_i4*>(&sK[16 * kt + l16][16 * kk]);
+                acc[kt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, acc[kt], false);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = 16 * w + 2 * i + (lane >> 4);
+            const float wt = sW[r][h];
+            const float qsc = sQs[r];
+            #pragma unroll
+            for (int kt = 0; kt < 4; ++kt) tot[kt][i] = idxq8_head_score(acc[kt][i], qsc, sKs[16 * kt + l16], wt, tot[kt][i]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = 16 * w + 2 * i + (lane >> 4);
+        if (r >= tc) continue;
+        const int q_pos = pos_start + t0 + r;
+        float* dst = scores + (int64_t)(t0 + r) * score_stride;
+        #pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            const int j = j0 + 16 * kt + l16;
+            if (j <= q_pos) dst[j] = tot[kt][i];
+        }
+    }
+#else
+    (void)q_idx; (void)w_idx; (void)cache; (void)scores; (void)pos_start; (void)T; (void)score_stride;
+    (void)idx_heads; (void)w_scale;
+#endif
+}
 #endif  // STRATA_USE_HIP
 
 }  // namespace
@@ -2921,6 +3020,25 @@ bool nc_dsa_indexer_scores_wmma(const __nv_bfloat16* q_idx, const __nv_bfloat16*
 #else
     (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores; (void)pos_start; (void)T; (void)score_stride;
     (void)idx_heads; (void)idx_dim; (void)w_scale; (void)stream;
+    return false;
+#endif
+}
+
+bool nc_dsa_indexer_scores_wmma_q8(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const uint8_t* idx_k_cache,
+                                   float* scores, int pos_start, int T, int score_stride, int idx_heads, float w_scale,
+                                   cudaStream_t stream) {
+#if defined(STRATA_USE_HIP)
+    static const bool env_off = [] { const char* v = std::getenv("NC_WMMA_IDX"); return v && v[0] == '0'; }();
+    if (env_off || idx_heads < 1 || idx_heads > 4 || T < 16) return false;
+    if (!nc_kquant_grouped_wide(NcQuantType::Q3_K, NcQuantType::Q3_K, 768, 4096)) return false;   // gfx11 matrix cores
+    const int max_kv = pos_start + T;
+    dim3 grid((unsigned)((max_kv + NC_IDX_TJ - 1) / NC_IDX_TJ), (unsigned)((T + NC_IDX_TQ - 1) / NC_IDX_TQ));
+    k_dsa_indexer_scores_wmma_q8<<<grid, 128, 0, stream>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T,
+                                                            score_stride, idx_heads, w_scale);
+    return true;
+#else
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores; (void)pos_start; (void)T; (void)score_stride;
+    (void)idx_heads; (void)w_scale; (void)stream;
     return false;
 #endif
 }
