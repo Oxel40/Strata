@@ -136,8 +136,14 @@ $B/llamacpp_ids $N/tiny-a-gguf/tiny-a-bf16.gguf 1,17,256 $N/dumps/x/llama 8     
 N=/run/media/erik/7092D9D692D9A0C0/strata-nano; B=/home/erik/Documents/gits/Strata/nano-builds
 HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf \
   --mtp-dir $N/official --mtp-depth 2 --chunk 4096 --mtp-draft-vocab 32768 --mtp-draft-ids $N/quant/draft-ids.txt \
-  --port 8091 --host 127.0.0.1 --ctx 1048576 --elastic 1 --kv q8_0 --idx-kv q8
+  --port 8091 --host 127.0.0.1 --ctx 1048576 --elastic 1 --kv q8_0 --idx-kv q8 \
+  --temp 1.0 --top-p 1.0 --min-p 0.005 --reasoning high --gen 32768
 ```
+
+- The last line sets the server's defaults for requests that leave a field out: Mistral's recommended sampling (model
+  card: temperature 1.0, top-p 1.0, min-p 0.005, `reasoning_effort` set explicitly, `high` being the model's default)
+  and a 32,768-token default for `max_tokens`. Without it the engine uses temperature 0, reasoning `low` and 2,048
+  tokens. Clients that send none of these (pi) get these defaults; the speed cells send their own temperature.
 
 - The default weights are **MXQ8** (53.39 GB): the official MXFP4 experts untouched and every non-expert matrix Q8_0
   (the recipe of Unsloth's UD-Q4_K_XL). C1 (`qs-C1-3.60.gguf`, Q3_K experts) is smaller and about 10 % faster, with
