@@ -218,12 +218,12 @@ finish before M4. Every milestone that changes numerics passes the CLAUDE.md lay
 
 | Commit | What |
 |---|---|
-| `4fdda6b20` | Merge #10138 at `9213f4f3b` (the PR head that day; newer than `baf8bbfc0`) |
-| `ddeb75059` | #10173's `ea5170824` (author carrotciallo); conflict in `nc_kernels.cu` includes, both sides kept |
-| `42cd34979` | gfx1101 in NemoChonk's default HIP target list |
-| `9516ada3d` | HIP compile fixes for code #10138 added after #10173's base: `--elastic` VMM through HIP's VMM API, IQ `__constant__` tables under `__HIPCC__` |
-| `664d54f20` | **Correctness fix:** HIP reports CC 11.x, so `sm_version >= 80` selected the CUDA-only MXFP4 tensor-core experts (bodies compiled out on HIP, 64-token groups the fallback cannot take). MXFP4 expert prefill at T >= 32 computed nothing on HIP; the unit test showed `cos=0.0000000`. Gated with `NC_HAVE_MXFP4_TC` |
-| `a4c336195` | Settings register entry `STRATA_TEST_MMPROJ` (read by `nc_unit_test`) |
+| `e68e36f5a` | Merge #10138 at `9213f4f3b` (the PR head that day; newer than `baf8bbfc0`) |
+| `73652ecad` | #10173's `ea5170824` (author carrotciallo); conflict in `nc_kernels.cu` includes, both sides kept |
+| `b4c411a9f` | gfx1101 in NemoChonk's default HIP target list |
+| `6323d5a5f` | HIP compile fixes for code #10138 added after #10173's base: `--elastic` VMM through HIP's VMM API, IQ `__constant__` tables under `__HIPCC__` |
+| `33d1e9058` | **Correctness fix:** HIP reports CC 11.x, so `sm_version >= 80` selected the CUDA-only MXFP4 tensor-core experts (bodies compiled out on HIP, 64-token groups the fallback cannot take). MXFP4 expert prefill at T >= 32 computed nothing on HIP; the unit test showed `cos=0.0000000`. Gated with `NC_HAVE_MXFP4_TC` |
+| `499b66318` | Settings register entry `STRATA_TEST_MMPROJ` (read by `nc_unit_test`) |
 
 - `nc_unit_test` (HIP 7.17.0, ROCm 10.2.0, RX 7800 XT gfx1101, `HIP_VISIBLE_DEVICES=0`): `ALL UNIT TESTS: PASS`.
   Skipped: the peer test (one GPU), the MXFP4 tensor-core test (not built for HIP). The elastic VMM test runs and passes
@@ -261,7 +261,7 @@ finish before M4. Every milestone that changes numerics passes the CLAUDE.md lay
   implementations.
 
 **Result, 2026-12-18: done.** Machine: the 7800 XT box in CLAUDE.md (ROCm 10.2.0, `HIP_VISIBLE_DEVICES=0`), factory
-paused. Code: `14f726d55` (M1 commit on `dae029a7e`) and `bbfaa2789` (FP8-B32 storage of the qscale linears). Dumps are under `strata-nano/dumps/`.
+paused. Code: `7cce1a3a5` (M1 commit on `312d09a49`) and `3394fac9d` (FP8-B32 storage of the qscale linears). Dumps are under `strata-nano/dumps/`.
 
 *Checkpoint.* `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `734979ee6f2e51b194a223139ce58b00f7a6dde2` is in
 `strata-nano/official/`: 4 shards, 63.29 GB, 60,861 tensors. `hf cache verify` checked all 10 files in the repo, and they
@@ -269,7 +269,7 @@ match. By dtype: BF16 13.49 GB, U8 (MXFP4 experts plus E8M0 scales) 49.63 GB, F3
 0.16 GB.
 
 *Real model on the 7800 XT* (`strata-nemochonk --model official --prompt "The capital of France is" --gen 24
---ctx 4096 --expert-profile off --tensor-table ...`). The first load (`14f726d55`) had 7.81 GiB (8.39 GB) of dense
+--ctx 4096 --expert-profile off --tensor-table ...`). The first load (`7cce1a3a5`) had 7.81 GiB (8.39 GB) of dense
 weights in VRAM, 1.2 GB over 1.7. The reason was that the engine kept the 104 `qscale` linears (2.30 GiB) as BF16
 after the E4M3 round trip, while 1.7 assumes FP8-B32. The engine now stores a BF16 weight whose qscale is a power of two
 as FP8-B32 (E4M3 byte + E8M0 block scale, `qscale_to_fp8`). These are the same values at half the size:
@@ -420,7 +420,7 @@ so the scale can be recomputed from the BF16 weights.
 - **Done when** the gates in CLAUDE.md pass on every prompt, on HIP, for the real model.
 
 **M2 result: done** (accepted 2026-12-19 with the aggregate gate, §4 item 11).
-- Setup: commit `2b5e981b7` (engine as of `bbfaa2789`: FP8-B32 qscale storage), RX 7800 XT gfx1101 / Ryzen 7 7700X /
+- Setup: commit `456d04950` (engine as of `3394fac9d`: FP8-B32 qscale storage), RX 7800 XT gfx1101 / Ryzen 7 7700X /
   64 GB, official BF16+MXFP4 weights.
 - Prompts: `strata-nano/dumps/m2/prompts.json`, sha256 `798d81dc37042763a18747ff2510cb285e3271b8f3098ffad716b6c350c717fb`
   (10 prompts, one of 2,600 tokens).
@@ -452,7 +452,7 @@ so the scale can be recomputed from the BF16 weights.
 - *Greedy, 64 tokens*: the same on 7 prompts. The other three differ only at near-ties: `capital` at token 63 (reference
   top-2 gap 0.024), `science` at 9 (0.060), `long` at 11 (0.028).
 - *Tool fix found on the way*: `nc_compare` paired a forced reference's `topk_w` with the wrong experts. That made every
-  MoE block fail; fixed in `2b5e981b7`, with a regression test.
+  MoE block fail; fixed in `456d04950`, with a regression test.
 
 ### M3: Greedy decode
 
@@ -464,7 +464,7 @@ so the scale can be recomputed from the BF16 weights.
 - **Testable without the full model:** greedy decode on the tiny model, compared with llama.cpp; the serve and
   parser tests (Python, no GPU).
 
-**M3 results so far** (2026-12-18, commit `ef975f89f` + `terminal/tools/nc_serve_check.py`, RX 7800 XT / 7700X /
+**M3 results so far** (2026-12-18, commit `bc276ea6b` + `terminal/tools/nc_serve_check.py`, RX 7800 XT / 7700X /
 64 GB, official BF16+MXFP4 weights, `--expert-profile off`; prompts `dumps/m2/prompts.json` sha256 `798d81dc…`):
 
 - *Engine HTTP server* (`--port 8091 --host 127.0.0.1 --ctx 16384`): `/health`, `/v1/models`, and
@@ -485,7 +485,7 @@ so the scale can be recomputed from the BF16 weights.
     rel 5e-7 (blk.1) and 5e-5 (blk.2) in `routed_out`; last-position logits are identical, and so is greedy. On the
     real model this flips near-ties: the reference's `capital` has top-2 gaps of 0.09 and 0.024 at tokens 61 and 63.
     So placement does change logits slightly, which M4's "placement must not change logits" rule forbids. Open for M4.
-- *Speed baseline* (2026-12-19, commit `2d0b908be`, RX 7800 XT / 7700X / 64 GB, factory paused, nothing else
+- *Speed baseline* (2026-12-19, commit `af464c368`, RX 7800 XT / 7700X / 64 GB, factory paused, nothing else
   running; `strata-nemochonk --bench --pp 512,4096,32768 --tg 128 --repeats 1 --ctx 33024 --expert-profile off`,
   defaults otherwise: `--mtp 0`, `--promote 3`, KV BF16, chunk 256). The bench prompt is the engine's repeated
   English+code text, so routing is easier than on real text; hit rates are from that prompt. One run each, not a
@@ -534,7 +534,7 @@ so the scale can be recomputed from the BF16 weights.
   equals gguf-py's) on the tiny model and on single real expert tensors; the allocation code on synthetic
   sensitivities.
 
-**Q so far** (2026-12-18, commit `ef975f89f`, same machine):
+**Q so far** (2026-12-18, commit `bc276ea6b`, same machine):
 
 - *Yardstick* (`tools/nc_quality.py`, `strata-nemochonk --score`). The quality set is `data/quant_quality/v1` (5
   segments) re-tokenized with Tekken, BOS + 1,000 tokens each: `strata-nano/quality/set.nc.ids.json`, sha256
@@ -627,7 +627,7 @@ so the scale can be recomputed from the BF16 weights.
   size and moves 3.45 GB from the dense part to the experts; it is 32 % below APEX's KL.
   BA (BK's budget with IQ3 up-projections) is 0.0259; C1 (only Q3_K/Q3_K and MXFP4 pairs, the fast kernels, see
   M3) is 0.0305 at 45.87 GB. Dense Q6_K (experts MXFP4) costs 0.0049, against Q8_0's 0.0025.
-- *Rule 5 on C1* (2026-12-19, commit `25d641d40`; the M2 prompt set `dumps/m2/prompts.json`, sha256 `798d81dc…`,
+- *Rule 5 on C1* (2026-12-19, commit `5b7fb3ba9`; the M2 prompt set `dumps/m2/prompts.json`, sha256 `798d81dc…`,
   all 2,785 positions; `strata-nano/dumps/q5/`). The engine (`--promote 0`) against the fp32 reference on the same
   GGUF (`nemochonk_ref.py --weights-gguf`), with the serve-mode reference on the same GGUF as the floor:
 
@@ -657,7 +657,7 @@ so the scale can be recomputed from the BF16 weights.
 - **Testable without the full model:** the offline hit-rate simulator; the bit-exactness of the CPU kernels against
   the scalar and GPU kernels on random blocks.
 
-**M4 so far** (2026-12-19, `tools/nc_eprof.py`, commit after `bd4e5c47d`):
+**M4 so far** (2026-12-19, `tools/nc_eprof.py`, commit after `7f1e9526d`):
 - *Profile*: `strata-nano/quant/calib.eprof`, the imatrix's routing counts on the 80k-token calibration text. 22.36M
   expert uses; 37 of 14,336 experts never used.
 - *Offline hit rate*: the held-out trace (`calib/heldout-taps`, 8,192 tokens of other text, all 28 MoE layers),
@@ -676,7 +676,7 @@ so the scale can be recomputed from the BF16 weights.
   about 15 points. A profile helps only the cold start. What remains to measure on the card: the PCIe cost of the
   swaps (this replay counts hits, not time), and the numerics issue from M3 (promotion makes outputs depend on
   history at the near-tie level).
-- *On the card* (C1, bench prompt, `--pp 512,4096 --tg 256`, 2026-12-19, commit `a4daec960`):
+- *On the card* (C1, bench prompt, `--pp 512,4096 --tg 256`, 2026-12-19, commit `f13ede589`):
 
   | placement | prefill 512 / 4K | decode | VRAM hits |
   |---|---|---:|---:|
@@ -706,7 +706,7 @@ so the scale can be recomputed from the BF16 weights.
 - **Testable without the full model:** the rollback and acceptance logic on the tiny model with an MTP layer
   (llama.cpp #35025 checked partial rollback against a direct decode the same way: max logit difference 4.8e-6).
 
-**M5 results** (2026-12-19, commit `a4daec960`):
+**M5 results** (2026-12-19, commit `f13ede589`):
 - *Tiny model with an MTP layer* (`nc_tiny_model.py --mtp 3 --mtp-identity`, `strata-nano/tiny-mtp`; drafts accepted
   8–12 %): greedy is identical with MTP off and at depths 1–3 for 64 tokens. Over 512 tokens the sequences part at
   near-ties: the first split (prompt `1,1500`, step 25) has a reference gap of 0.0046 in log-prob, and MTP on picks
@@ -775,7 +775,7 @@ so the scale can be recomputed from the BF16 weights.
 18. Default weights (2026-12-19, replaces item 14): **MXQ8**, `strata-nano/quant/qs-MXQ8.gguf` (53.39 GB): the official
     MXFP4 experts untouched, every non-expert matrix Q8_0 (`q-dense-q8-args.sh`), from the qscale-patched BF16 GGUF.
     Quality set vs the official weights: **KL 0.00253, p99 0.0256, top-1 97.80 %, PPL 3.538** (ref 3.537); C1 0.0303 /
-    0.283 / 92.69 % / 3.600. Speed over HTTP with MTP depth 2 (commit `fbee1bf9b`): prefill 4K 1,126 / 32K 1,066
+    0.283 / 92.69 % / 3.600. Speed over HTTP with MTP depth 2 (commit `18d0d1123`): prefill 4K 1,126 / 32K 1,066
     tok/s, decode 4K 57.0 / 46.5 (T 0 / T 1), 32K 52.0 / 45.7; C1 1,266 / 1,181, 61.0 / 51.9, 58.1 / 48.1. Unsloth
     publish the same recipe as UD-Q4_K_XL (53.38 GB, KL 0.0016 on their own texts against their UD-Q8_K_XL; their
     UD-Q3_K_XL, 49.9 GB, KL 0.0081, UD-IQ3_XXS, 41.4 GB, KL 0.0418): on our set the recipe reads about 1.5x higher.
@@ -786,7 +786,7 @@ so the scale can be recomputed from the BF16 weights.
     (the path before them: 0.00237) nor by Q8_0 rounding (an fp32 prefill GEMM: 0.00251). One run varies by about
     +-0.0002: the engine on the official safetensors scores 0.00187-0.00197 (floor 0.00192), on the BF16 GGUF
     0.00201-0.00231.
-20. Speed goal "at least as good as QFN" (2026-12-19, commits `e90a373c6` .. `0cb3e4bba`). Speed cells over HTTP,
+20. Speed goal "at least as good as QFN" (2026-12-19, commits `7993afa03` .. `cebd7435a`). Speed cells over HTTP,
     MXQ8, MTP depth 2, `--chunk 4096`, RX 7800 XT / 7700X / 64 GB, factory paused; prompt tok/s / decode tok/s at
     T 0 and T 1:
 
@@ -866,7 +866,7 @@ so the scale can be recomputed from the BF16 weights.
       top-k that decode used (`NC_DSA_MULTI_ROWS=6` is the old split). Its scratch rows have a fixed stride now
       (`nc_dsa_topk_scratch_row_words(max_ctx)`): it was 2052 + the call's length, and `k_dsa_find_bin11` clears only
       the histogram it read, so a row that moved counted the last call's meta words and candidates as histogram.
-      **This was a bug in `3fbcf689a` and earlier too**, for rows 1-2 of the 3-row MTP verify past 8,192 tokens: with
+      **This was a bug in `219643704` and earlier too**, for rows 1-2 of the 3-row MTP verify past 8,192 tokens: with
       the old stride about 3,500 of a verify call's 6,144 indices differ from the radix top-k in every call after the
       first (unit test, 10 calls). So the second and third token of an MTP step attended mostly to the wrong keys in
       the DSA layers. The new unit test runs calls of 1-32 rows and changing length on one scratch against the radix
@@ -932,7 +932,7 @@ so the scale can be recomputed from the BF16 weights.
     unstaged: 54.07 / 54.05 tok/s; VRAM hits 79.6 / 74.8 % (with promotion); per 4,000 MoE layers wall 2.64 / 2.64 s,
     router wait (GPU behind) 1.54 / 1.45 s, CPU expert wait 0.48 / 0.61 s. Staging saves CPU-expert time and costs the
     same in GPU time (old rows read over PCIe); decode at 490K is GPU-bound. Staged KV stays an option, off by default.
-23. Decode at long context (2026-12-20, commit `17d038c3c`). RX 7800 XT / 7700X / 64 GB, MXQ8, 8-bit KV, factory
+23. Decode at long context (2026-12-20, commit `b503ef2b5`). RX 7800 XT / 7700X / 64 GB, MXQ8, 8-bit KV, factory
     paused. `NC_FAKE_CTX=N` (CLI, timing only) repeats the prompt's KV rows up to N and decodes from there: at 492,834
     without MTP 54.16 tok/s against 54.05 for the real prompt, so decode can be profiled without a 6-minute prefill.
     Kernel trace of that decode (`rocprofv3`, per token, without MTP): dense Q8_0 GEMVs 8.2 ms (52 % of GPU time,
