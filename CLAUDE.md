@@ -33,6 +33,14 @@ specific to this fork and this machine. Current work: Mistral 5 Nano (NemoChonk-
     was already paused by the user when we started, leave it paused, and ask before running `resume.sh`. Do not kill
     the server or the engine, and do not stop anything else you did not start.
   - The user said (2026-12-18) that for now it is fine to pause the factory and use the whole machine.
+- **Since 2026-12-20 the factory runs on Nano (A/B test against Qwen, the user's decision).** `strata.service` (systemd
+  user unit) now runs the NemoChonk engine with the serve default on 127.0.0.1:8091 (no API key, so loopback only); it
+  is disabled at boot. The Qwen unit is saved as `~/.config/systemd/user/strata.service.qwen-20261220`, and nothing
+  listens on 8080 (the homelab's Hermes has no model during the test). `~/.config/factory/env` has a marked block that
+  sets the four factory roles to `nano/qs-MXQ8.gguf` (pi provider `nano` in `~/.pi/agent/models.json`), `STRATA_URL`
+  to 8091 and `AGENT_MEMORY_MAX=8G`. Nano has no `/unload`: `pause.sh` stops the agents but Nano keeps its ~50 GB, so
+  for engine experiments stop it with `systemctl --user stop strata.service` (and start it again after). Switch back:
+  delete that block, copy the Qwen unit back, `systemctl --user daemon-reload`, enable and start `strata.service`.
 - **Model files** (checkpoint 63.3 GB, quants about 38 GB, dumps) go in **one new folder on the Kingston NVMe**:
   `/run/media/erik/7092D9D692D9A0C0/strata-nano/`. That partition is the **Windows install** (NTFS, mounted with
   ntfs3; it holds `hiberfil.sys` and `pagefile.sys`). Only create and change files inside `strata-nano/`. Never
