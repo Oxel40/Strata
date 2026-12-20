@@ -136,6 +136,13 @@ inline uint64_t nc_vmm_granularity(int dev_id) {
     prop.location.id = dev_id;
     size_t g = 0;
     if (a.get_gran(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || g == 0) return 0;
+#if defined(STRATA_USE_HIP)
+    // ROCm reports a 4 KiB minimum, but every hipMemCreate takes at least 2 MiB of VRAM (measured on gfx1101,
+    // ROCm 10.2: 1,000 creates of 4 KiB use 2,000 MiB). Chunks of the reported minimum made --elastic's KV and expert
+    // pools cost 512x their size; use 2 MiB chunks, CUDA's usual minimum.
+    const size_t hip_chunk = (size_t)2 << 20;
+    if (g < hip_chunk) g = ((hip_chunk + g - 1) / g) * g;
+#endif
     return (uint64_t)g;
 }
 

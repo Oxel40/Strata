@@ -444,6 +444,10 @@ struct GpuCtx {
     std::vector<int> elastic_moe_max_slots;
     std::vector<DsaCache*> elastic_dsas;
     int kv_mapped_tokens = 0;
+    // --elastic: free VRAM the KV growth leaves alone (opts.vram_reserve_gib, the headroom the expert placement kept);
+    // past it the KV takes chunks from the expert pool. Without this the growth used up the headroom and later
+    // runtime allocations (kernel scratch, BLAS workspaces) failed: "out of memory" at 64K tokens on a 16 GB card.
+    size_t vmm_headroom = 0;
 
     template <typename T>
     T* dev_alloc(size_t count, std::string& err) {
@@ -814,8 +818,13 @@ struct NcEngine::Impl {
         const int64_t cv = kv_chunks_for_bytes(tokens, kv_row_b, gran);
         const int64_t ci = kv_chunks_for_bytes(tokens, (size_t)cfg.dsa_head_dim * sizeof(__nv_bfloat16), gran);
         auto take_fn = [&]() -> uint64_t {
-            uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
-            if (h != 0) return h;
+            size_t free_b = 0, tot_b = 0;
+            const bool room = stats == nullptr ||   // at load (no stats) the expert pool does not exist yet
+                              (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b >= g.vmm_headroom + gran);
+            if (room) {
+                uint64_t h = nc_vmm_chunk_new(g.dev_id, gran);
+                if (h != 0) return h;
+            }
             return stats ? borrow_expert_chunk(g, *stats) : 0;
         };
         if (!dc.k_vmm.map_range(0, ck, take_fn) ||
@@ -4357,6 +4366,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (opts.elastic) {
             const size_t gran = (size_t)nc_vmm_granularity(g.dev_id);
             avail_b = (avail_b > gran) ? (avail_b - gran) : 0;
+            g.vmm_headroom = reserve_b;
         }
         int slots_per_layer = 0;
         if (!gpu_moes.empty()) {

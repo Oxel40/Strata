@@ -22,8 +22,8 @@ import time
 import urllib.request
 
 CELLS = {"short": (0, 400, 3), "4k": (13500, 256, 3), "32k": (108000, 256, 1),
-         # not factory cells: long-context checks (about 62K, 121K and 243K tokens; the server needs --ctx 131072 / 262144)
-         "64k": (216000, 256, 1), "128k": (440000, 256, 1), "256k": (880000, 256, 1)}
+         # not factory cells: long-context checks (about 62K, 121K, 246K, 490K and 700K tokens; the server needs --ctx 131072 / 262144 / 524288 / 1048576)
+         "64k": (216000, 256, 1), "128k": (440000, 256, 1), "256k": (880000, 256, 1), "512k": (1800000, 256, 1), "700k": (2500000, 256, 1)}
 SAMPLE_PROD = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
 
 

@@ -136,7 +136,7 @@ $B/llamacpp_ids $N/tiny-a-gguf/tiny-a-bf16.gguf 1,17,256 $N/dumps/x/llama 8     
 N=/run/media/erik/7092D9D692D9A0C0/strata-nano; B=/home/erik/Documents/gits/Strata/nano-builds
 HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf \
   --mtp-dir $N/official --mtp-depth 2 --chunk 4096 --mtp-draft-vocab 32768 --mtp-draft-ids $N/quant/draft-ids.txt \
-  --port 8091 --host 127.0.0.1 --ctx 40960
+  --port 8091 --host 127.0.0.1 --ctx 524288 --elastic 1
 ```
 
 - The default weights are **MXQ8** (53.39 GB): the official MXFP4 experts untouched and every non-expert matrix Q8_0
@@ -168,6 +168,11 @@ HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf
 - gfx11 matrix-core paths: grouped experts (`NC_WMMA_MOE=0` / `NC_WMMA_MXFP4=0`), the DSA indexer prefill scores
   (`NC_WMMA_IDX=0`). Other switches for A/B: `NC_GEMM_PAD=0` (padded prefill GEMMs), `NC_GDP_SCAN=0` (GDP scan
   kernel), `NC_MOE_INTER_TASKS=N` (rows per MXFP4 expert launch, default 8192), `NC_DSA_MULTI_ROWS=1`.
+- Long context: `--elastic 1` maps the KV cache as the context grows and takes the VRAM from the expert slots (back on
+  reset), so a large `--ctx` costs nothing until it is used (90 slots per MoE layer at load). KV is 11.25 KiB per token
+  with BF16, 7.0 KiB with `--kv q8_0` (8-bit K/V; the indexer keys stay BF16). BF16 KV fills the card at about 720K
+  tokens, 8-bit at about 1M. Measured (T 0): 490K tokens 918 / 45.9 tok/s (BF16 KV) and 869 / 54.9 (8-bit); 787K
+  tokens (8-bit, `--ctx 1048576`) 646 / 45.2. 8-bit KV costs 7-9 % prefill on short prompts.
 - **Dumps of the long prompt (2,600 tokens) are about 13 GB per directory** (engine and each reference): about 41 GB for
   one forced-routing check. Check `df -h` first (the partition filled up on 2026-12-19) and delete the raw taps after
   the compare, keeping `compare.txt` and the logs.

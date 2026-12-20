@@ -2555,9 +2555,15 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     }
 }
 
-template <NcKvType KV>
+template <NcKvType KV, bool DQ = false>
 __device__ __forceinline__ void d_unpack_smem_kv8(const uint4* smem_row, int lane, float out[8]) {
-    if constexpr (KV == NcKvType::BF16) {
+    if constexpr (DQ) {
+        // the loader already decoded the row to fp32 (k_mqa_attn_mqa16<Q8_0, true>)
+        const float4 lo = reinterpret_cast<const float4*>(smem_row)[lane * 2];
+        const float4 hi = reinterpret_cast<const float4*>(smem_row)[lane * 2 + 1];
+        out[0] = lo.x; out[1] = lo.y; out[2] = lo.z; out[3] = lo.w;
+        out[4] = hi.x; out[5] = hi.y; out[6] = hi.z; out[7] = hi.w;
+    } else if constexpr (KV == NcKvType::BF16) {
         const uint4 kb = smem_row[lane];
         const float2 p01 = nc_bf162_to_f32x2_dev(kb.x);
         const float2 p23 = nc_bf162_to_f32x2_dev(kb.y);
@@ -2587,7 +2593,10 @@ __device__ __forceinline__ void d_unpack_smem_kv8(const uint4* smem_row, int lan
 
 // Roofline 16-Warp Shared-KV MQA FlashAttention (reads K,V ONCE across all 16 Q heads via LDG.E.128!)
 // 16 warps (512 threads) = 16 Q heads; 32 lanes x 8 dims = 256 head_dim; 8 KV vectors per tile in smem!
-template <NcKvType KV>
+// DQ (Q8_0 only): the loader decodes each row to fp32 in shared memory (the same d * q products), so the 16 heads read
+// it with two 16-byte loads per lane instead of nine byte loads at a 34-byte stride (bank conflicts); 8-bit KV prefill
+// was 14-23 % slower than BF16 on gfx1101 because of those reads.
+template <NcKvType KV, bool DQ = false>
 __global__ void __launch_bounds__(512, 2)
 k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
                  const void* __restrict__ k_cache,
@@ -2615,7 +2624,8 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
 
     constexpr int ROW_BYTES = (KV == NcKvType::BF16) ? 512 : ((KV == NcKvType::Q8_0) ? 272 : 144);
     constexpr int ROW_U4    = ROW_BYTES / 16; // 32 (BF16), 17 (Q8_0), 9 (Q4_0)
-    constexpr int SMEM_U4   = (KV == NcKvType::BF16) ? 32 : ((KV == NcKvType::Q8_0) ? 18 : 10);
+    static_assert(!DQ || KV == NcKvType::Q8_0, "DQ is the Q8_0 fp32-in-smem variant");
+    constexpr int SMEM_U4   = DQ ? 64 : ((KV == NcKvType::BF16) ? 32 : ((KV == NcKvType::Q8_0) ? 18 : 10));
     __shared__ uint4 s_k[8][SMEM_U4];
     __shared__ uint4 s_v[8][SMEM_U4];
 
@@ -2648,7 +2658,26 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
         if (ld_tk < cnt) {
             kv_pos = sp_row ? __ldg(sp_row + base + ld_tk) : (base + ld_tk);
         }
-        if (kv_pos >= 0 && ld_d8 < ROW_U4) {
+        if constexpr (DQ) {
+            if (kv_pos >= 0) {
+                // lane ld_d8 decodes elements [8 * ld_d8, 8 * ld_d8 + 8): block e0 / 32, 2-byte aligned int8 pairs
+                const uint8_t* rb = (is_v_loader ? v_bytes : k_bytes) + (int64_t)kv_pos * ROW_BYTES;
+                const int e0 = ld_d8 * 8;
+                const uint8_t* bp = rb + (e0 >> 5) * 34;
+                const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(bp))));
+                const unsigned short* qp = reinterpret_cast<const unsigned short*>(bp + 2 + (e0 & 31));
+                float f[8];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const unsigned short w = __ldg(qp + i);
+                    f[2 * i]     = d * static_cast<float>(static_cast<int8_t>(w & 0xFF));
+                    f[2 * i + 1] = d * static_cast<float>(static_cast<int8_t>(w >> 8));
+                }
+                float4* dst = reinterpret_cast<float4*>(is_v_loader ? s_v[ld_tk] : s_k[ld_tk]) + ld_d8 * 2;
+                dst[0] = make_float4(f[0], f[1], f[2], f[3]);
+                dst[1] = make_float4(f[4], f[5], f[6], f[7]);
+            }
+        } else if (kv_pos >= 0 && ld_d8 < ROW_U4) {
             if (!is_v_loader) {
                 s_k[ld_tk][ld_d8] = __ldg(reinterpret_cast<const uint4*>(k_bytes + (int64_t)kv_pos * ROW_BYTES) + ld_d8);
             } else {
@@ -2662,7 +2691,7 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
             int pos = sp_row ? __ldg(sp_row + base + tk) : (base + tk);
             if (pos < 0) continue;
             float kv[8];
-            d_unpack_smem_kv8<KV>(s_k[tk], lane, kv);
+            d_unpack_smem_kv8<KV, DQ>(s_k[tk], lane, kv);
             float dot = q0 * kv[0] + q1 * kv[1]
                       + q2 * kv[2] + q3 * kv[3]
                       + q4 * kv[4] + q5 * kv[5]
@@ -2674,7 +2703,7 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
             float p       = __expf(qk - new_max);
 
             float vv[8];
-            d_unpack_smem_kv8<KV>(s_v[tk], lane, vv);
+            d_unpack_smem_kv8<KV, DQ>(s_v[tk], lane, vv);
 
             a0 = fmaf(a0, alpha, p * vv[0]);
             a1 = fmaf(a1, alpha, p * vv[1]);
@@ -2975,6 +3004,18 @@ __global__ void k_mqa_attn_tiled_tc(const __nv_bfloat16* __restrict__ q,
 #endif
 }
 
+// Q8_0 KV attention decodes rows to fp32 in shared memory (k_mqa_attn_mqa16<Q8_0, true>); NC_KV8_DQ=0 or
+// nc_set_kv8_dq(0) selects the byte-reading kernel. Both compute the same products; the unit test checks they agree.
+static int g_kv8_dq = -1;
+void nc_set_kv8_dq(int on) { g_kv8_dq = on ? 1 : 0; }
+bool nc_kv8_dq_enabled() {
+    if (g_kv8_dq < 0) {
+        const char* e = std::getenv("NC_KV8_DQ");
+        g_kv8_dq = (e && e[0] == '0') ? 0 : 1;
+    }
+    return g_kv8_dq != 0;
+}
+
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
@@ -3027,9 +3068,14 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                 q, k_cache, v_cache, sparse_idx, topk,
                 out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
         } else if (kv_type == NcKvType::Q8_0) {
-            k_mqa_attn_mqa16<NcKvType::Q8_0><<<grid, 512, 0, stream>>>(
-                q, k_cache, v_cache, sparse_idx, topk,
-                out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+            if (nc_kv8_dq_enabled())
+                k_mqa_attn_mqa16<NcKvType::Q8_0, true><<<grid, 512, 0, stream>>>(
+                    q, k_cache, v_cache, sparse_idx, topk,
+                    out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
+            else
+                k_mqa_attn_mqa16<NcKvType::Q8_0><<<grid, 512, 0, stream>>>(
+                    q, k_cache, v_cache, sparse_idx, topk,
+                    out, split_out_scratch, split_ml_scratch, pos_start, n_heads, n_splits);
         } else {
             k_mqa_attn_mqa16<NcKvType::Q4_0><<<grid, 512, 0, stream>>>(
                 q, k_cache, v_cache, sparse_idx, topk,

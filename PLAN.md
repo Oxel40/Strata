@@ -838,3 +838,25 @@ so the scale can be recomputed from the BF16 weights.
 
     `--ctx 524288` loads with 29 slots per MoE layer (not timed); `--ctx 1048576` (the model's maximum) does not fit in
     16 GB.
+21. Long context (2026-12-20). `--elastic 1` (CUDA/HIP VMM KV that borrows expert slots) did not work on HIP: ROCm
+    reports a 4 KiB VMM granularity, but every `hipMemCreate` takes 2 MiB, so 4 KiB chunks cost 512x (0 expert slots at
+    load). Fixed with 2 MiB chunks on HIP, and the KV growth now leaves the load's VRAM headroom free (before, it used
+    it up and later allocations failed at 64K tokens). `--kv q8_0`: the attention kernel decodes the 8-bit rows to fp32
+    in shared memory (bit-identical to the old kernel, unit test), prefill loss 14-23 % -> 5-9 %.
+    Quality of `--kv q8_0`: per tap with forced routing on the 2,600-token prompt ALL GATES PASS (`dumps/q14`, logits KL
+    2.43e-4, gate 2.87e-4; DSA mixer_out rel 8.5e-3 vs floor 7.1e-3); rule-5 aggregate (`dumps/q13`) mean KL 0.00251 /
+    0.00211, p99 0.0182 / 0.0190, top-1 98.13 / 98.42 %, long 0.00127 / 0.00136 (floor 0.00133); at 120,899 tokens
+    (`dumps/q15`, text sha256 c68eee07395fe620, no reference that long) 8-bit vs BF16 KV KL 0.00065 against 0.00061
+    between two BF16 runs, top-1 99.51 vs 99.50 %, flat along the context.
+
+    | --ctx | KV | prompt tokens | prompt tok/s | decode tok/s | VRAM hits |
+    |---|---|---|---|---|---|
+    | 524,288 | BF16 | 120,946 | 1,453 | 61.7 | 49.9 % |
+    | 524,288 | BF16 | 245,801 | 1,223 | 56.7 | 39.4 % |
+    | 524,288 | BF16 | 490,122 | 918 | 45.9 | 19.5 % |
+    | 524,288 | 8-bit | 3,566 / 30,556 | 1,678 / 1,555 | 69.2 / 65.3 | |
+    | 524,288 | 8-bit | 490,124 | 869 | 54.9 | 35.6 % |
+    | 1,048,576 | 8-bit | 787,065 | 646 | 45.2 | 17.4 % |
+
+    (T 0, 1 rep per long cell; BF16 KV at 4K / 32K: 1,811 / 69.2 and 1,709 / 62.2.) `nano-serve.sh` now runs
+    `--ctx 524288 --elastic 1`. Output quality past 120K tokens is not checked.

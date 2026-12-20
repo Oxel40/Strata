@@ -2524,6 +2524,37 @@ static bool test_dsa_kv_quant_parity() {
     run_and_cos(nullptr, c8_dense, c4_dense);
     run_and_cos((const int32_t*)d_sp, c8_sp, c4_sp);
 
+    // Q8_0: the fp32-in-shared-memory kernel (default) against the byte-reading one, bit for bit: decode (T 1, split
+    // partials, dense and sparse) and a 32-token prefill (one split, direct output).
+    bool kv8_same = true;
+    {
+        const int Tp = 32;
+        std::vector<uint16_t> h_q32((size_t)Tp * n_heads * head_dim);
+        std::mt19937 r32(4242);
+        std::normal_distribution<float> n32(0.0f, 1.0f);
+        for (auto& v : h_q32) v = f32_to_bf16(n32(r32));
+        void *d_q32 = nullptr, *d_o32 = nullptr;
+        cudaMalloc(&d_q32, h_q32.size() * 2);
+        cudaMalloc(&d_o32, h_q32.size() * 2);
+        cudaMemcpy(d_q32, h_q32.data(), h_q32.size() * 2, cudaMemcpyHostToDevice);
+        auto run8 = [&](int dq, const int32_t* sp, int T, const void* qd) {
+            nc_set_kv8_dq(dq);
+            nc_mqa_attention((const __nv_bfloat16*)qd, d_k_q8, d_v_q8, sp, topk, (__nv_bfloat16*)d_o32, (float*)d_split_o,
+                             (float*)d_split_ml, kv_len - T, T, n_heads, head_dim, 0, nullptr, NcKvType::Q8_0);
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> o((size_t)T * n_heads * head_dim);
+            cudaMemcpy(o.data(), d_o32, o.size() * 2, cudaMemcpyDeviceToHost);
+            return o;
+        };
+        kv8_same = run8(1, nullptr, 1, d_q) == run8(0, nullptr, 1, d_q) &&
+                   run8(1, (const int32_t*)d_sp, 1, d_q) == run8(0, (const int32_t*)d_sp, 1, d_q) &&
+                   run8(1, nullptr, Tp, d_q32) == run8(0, nullptr, Tp, d_q32);
+        nc_set_kv8_dq(1);
+        cudaFree(d_q32); cudaFree(d_o32);
+        std::printf("[%s] Q8_0 KV attention, fp32-smem kernel == byte kernel (decode dense / sparse, 32-token prefill)\n",
+                    kv8_same ? "PASS" : "FAIL");
+    }
+
     cudaFree(d_k_in); cudaFree(d_v_in); cudaFree(d_q); cudaFree(d_sp);
     cudaFree(d_k_bf16); cudaFree(d_v_bf16);
     cudaFree(d_k_q8); cudaFree(d_v_q8);
@@ -2531,7 +2562,7 @@ static bool test_dsa_kv_quant_parity() {
     cudaFree(d_o_bf16); cudaFree(d_o_q8); cudaFree(d_o_q4);
     cudaFree(d_split_o); cudaFree(d_split_ml);
 
-    bool pass = (c8_dense > 0.9995 && c4_dense > 0.985 && c8_sp > 0.9995 && c4_sp > 0.985);
+    bool pass = (c8_dense > 0.9995 && c4_dense > 0.985 && c8_sp > 0.9995 && c4_sp > 0.985) && kv8_same;
     std::printf("[%s] DSA KV quant parity (dense: Q8_0 cos=%.6f, Q4_0 cos=%.6f | sparse: Q8_0 cos=%.6f, Q4_0 cos=%.6f)\n",
                 pass ? "PASS/CHECK" : "FAIL", c8_dense, c4_dense, c8_sp, c4_sp);
     return pass;

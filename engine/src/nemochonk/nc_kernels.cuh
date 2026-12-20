@@ -260,6 +260,9 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false);
 
+// Q8_0 KV attention kernel choice (see nc_kernels.cu); default on, NC_KV8_DQ=0 turns it off.
+void nc_set_kv8_dq(int on);
+bool nc_kv8_dq_enabled();
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
                       const int32_t* sparse_idx, int topk,
