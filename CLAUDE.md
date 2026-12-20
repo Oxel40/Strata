@@ -136,7 +136,7 @@ $B/llamacpp_ids $N/tiny-a-gguf/tiny-a-bf16.gguf 1,17,256 $N/dumps/x/llama 8     
 N=/run/media/erik/7092D9D692D9A0C0/strata-nano; B=/home/erik/Documents/gits/Strata/nano-builds
 HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf \
   --mtp-dir $N/official --mtp-depth 2 --chunk 4096 --mtp-draft-vocab 32768 --mtp-draft-ids $N/quant/draft-ids.txt \
-  --port 8091 --host 127.0.0.1 --ctx 1048576 --elastic 1 --kv q8_0
+  --port 8091 --host 127.0.0.1 --ctx 1048576 --elastic 1 --kv q8_0 --idx-kv q8
 ```
 
 - The default weights are **MXQ8** (53.39 GB): the official MXFP4 experts untouched and every non-expert matrix Q8_0
@@ -188,9 +188,13 @@ HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf
 - Long prompts on the CLI: `--ids @FILE` reads the ids from a file (an argv string is limited to 128 KiB).
 - Decode at long context (PLAN.md decision 23): `NC_FAKE_CTX=N` (CLI, timing only) repeats the prompt's KV rows up to
   N and decodes from there, so a 490K decode can be profiled without its 6-minute prefill. The MTP verify scores its
-  rows in one pass over the indexer keys (`NC_IDX_ROWS=0`: the old one-row scorer): 490K, MTP, 34.6 -> 31.6 ms per
-  step. `--idx-kv q8` (off by default) stores the indexer keys in 8 bits (132 instead of 256 bytes per token): 490K
-  decode 54.1 -> 56.9 tok/s without MTP, 30.0 ms per MTP step; quality within run noise (`dumps/q18`).
+  rows in one pass over the indexer keys (`NC_IDX_ROWS=0`: the old one-row scorer). `--idx-kv q8` (the serve default,
+  `nano-serve.sh`; the engine's default is bf16) stores the indexer keys in 8 bits (132 instead of 256 bytes per
+  token). Real 492,834-token prompt, serve config: 34.6 -> 31.6 (multi-row) -> 29.9 ms per MTP step (8-bit keys),
+  prefill 1,280 -> 1,328 tok/s. Quality: `dumps/q18` (aggregate, 120K), `dumps/q19` (per tap, `analysis.txt`).
+- The forced per-tap check's last-position KL includes the LM head's Q8_1 activations (the Q8_0 GEMV quantizes
+  `final_h` to 8 bits): 3-4e-4 on the 2,600-token prompt, against a serve floor that can be as low as 4e-5. The
+  reference's `--act-q8` gives the same head (`dumps/q19/analysis.txt`: KL 1.1e-7 to the engine).
 - **Dumps of the long prompt (2,600 tokens) are about 13 GB per directory** (engine and each reference): about 41 GB for
   one forced-routing check. Check `df -h` first (the partition filled up on 2026-12-19) and delete the raw taps after
   the compare, keeping `compare.txt` and the logs.

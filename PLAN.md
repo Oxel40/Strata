@@ -958,3 +958,17 @@ so the scale can be recomputed from the BF16 weights.
       `toolcall` swing (0.024-0.061; under 2,048 tokens, the indexer is not used there). 120,898 tokens (sha
       `f0c4973c5427b031`, against BF16-KV run 1 of `dumps/q15`): KL 0.00066, top-1 99.49 % (8-bit KV with BF16
       indexer keys 0.00065 / 99.50 %, BF16 run 2 0.00061). No per-tap check yet.
+      Per tap (`dumps/q19`, forced routing, 2,600 tokens, `--kv q8_0 --idx-kv q8`; `analysis.txt` and `scripts/`):
+      every tap within 1.5x the floor except blk.39 (a GDP block, no indexer): `mixer_out` rel 7.5e-2 (gate 5.1e-2),
+      88 % of it at position 2,308. Same-input check: the reference's blk.39 mixer on the engine's `attn_in` is rel
+      3.4e-3 (fp32) / 2.0e-3 (serve) from the engine's `mixer_out`, 4.1e-3 / 1.6e-3 at 2,308, while the reference
+      moves that row by 107 % between its own input and the engine's: amplified earlier rounding, recorded. The DSA
+      blocks past position 2,048 (where the indexer selects): at most 1.34x the floor (blk.22), no more than before
+      2,048 (blk.7 1.36x). Forced last-position KL 4.16e-4 against a gate of 1e-4 (the floor is 3.6e-5 here, 2.6e-4 in
+      q16): `final_h` there is within the floor (1.03e-2 vs 1.08e-2); the reference's LM head on the engine's
+      `final_h` gives 1.17e-4 with fp32 activations and 4.23e-4 with Q8_1 activations, 1.1e-7 from the engine. So the
+      excess is the Q8_0 LM head's Q8_1 activations (unchanged since MXQ8; q16 3.0e-4), not the indexer.
+      Real 492,834-token prompt, serve config, 300 tokens: prefill 1,280 -> 1,328 tok/s, 31.62 -> 29.92 ms per MTP step
+      (76.8 -> 80.6 tok/s; with the old scorer 34.60 ms, 72.6 tok/s).
+    Decided (2026-12-20, the user chose "per-tap check, then default"): `nano-serve.sh` passes `--idx-kv q8`. The engine
+    keeps bf16 as its default.
