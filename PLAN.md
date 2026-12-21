@@ -972,3 +972,43 @@ so the scale can be recomputed from the BF16 weights.
       (76.8 -> 80.6 tok/s; with the old scorer 34.60 ms, 72.6 tok/s).
     Decided (2026-12-20, the user chose "per-tap check, then default"): `nano-serve.sh` passes `--idx-kv q8`. The engine
     keeps bf16 as its default.
+24. Upstream v0.2.36 measured against this fork (2026-12-21; `dumps/up0236`, its `COMMIT` file, scripts in
+    `scripts/`). Fork `893f39aed`; upstream v0.2.36 `498e83443` (668 commits past our base, 445 in NemoChonk) and its
+    hotfix `5e99cab09`, built for gfx1101 from `engine/src/nemochonk/hip` in a separate worktree. RX 7800 XT / 7700X /
+    64 GB, factory paused, T 0, 256 tokens.
+    - **Upstream's PR engine** (`strata-nemochonk-pr`, our MXQ8 GGUF, HTTP speed cells; `--elastic` is refused on HIP,
+      so `--elastic 0`, one server per context): prefill / decode tok/s with MTP 4K 232 / 50.3, 32K 240 / 48.9,
+      128K 247 / 46.0, 512K 181 / 31.1; without MTP 4K 251 / 51.5, 128K 248 / 51.3, 512K 209 / 46.5. Ours, same cells
+      (decision 23 sweep): 1,830 / 70.4, 1,760 / 62.6, 1,640 / 63.7, 1,331 / 62.1.
+    - **ncx** (upstream's new engine, `.strata` packs only; Ultra pack, 50.70 GB, sha256 `ee07f145…`, HF revision
+      `d0bfcb0c`), `--serve` line protocol, the same id files as ours (all four share their first tokens):
+      | prompt | ncx 0.1.88 (lookup drafts) | ncx 0.1.88 + DMTP5 | ours (serve default, MTP 2) |
+      |---|---|---|---|
+      | 3,392 | 970 / 63.2 | 972 / 61.2 | 1,815 / 80.5 |
+      | 31,012 | 1,021 / 62.9 | 1,004 / 62.8 | 2,003 / 96.4 |
+      | 124,128 | 973 / 67.8 | 971 / 63.4 | 2,132 / 84.2 |
+      | 492,834 | 417 / 33.6 | 415 / 33.8 | 1,389 / 82.2 |
+      Greedy tokens: ncx and ours agree on the first 16 tokens of 3 prompts; at 124K both diverge at token 5
+      (different weights). `ncx run` (CLI) gives our engine's tokens on the 3,392 prompt.
+    - **ncx 0.1.87 (the v0.2.36 release) is broken in `--serve` on this card**: the first request is right, every later
+      request decodes garbage (token 0 in most positions), also with `--spec 0 --prefix-cache 0`. Upstream's
+      `04fead52f` ("track pp-pool staging writes ... restore on reset/stop", engine 0.1.88) fixes it: three repeated
+      requests give the right tokens. Nothing to report.
+    - **Quality** (our yardstick: `quality/set.nc.ids.json`, 4,995 positions, top-64 KL against the official
+      BF16+MXFP4 run). Ultra through `ncx golden --teacher-dir` with the reference's top-64 ids (`mk_teacher.py`,
+      `golden2tsv.py`; a self-test with the reference's own numbers gives KL 8e-5, top-1 100 %, the bias from the
+      swapped-in target id): **Ultra KL 0.01370, p99 0.1323, top-1 95.58 %, PPL 3.557** against MXQ8 0.00253 / 0.0256 /
+      97.80 % / 3.538 (reference 3.537). Ultra's README gives KLD 0.0097, top-1 98.25 % on its own set (Golden-36,
+      full vocabulary), not comparable to ours. Ultra's experts are 4.02 bpw (re-quantized), MXQ8 keeps the official
+      MXFP4 experts.
+    - Upstream PR-engine fixes since our base that apply to us: `aa4ca3ba0` (the Gumbel sampler's uniform draw can be
+      exactly 1.0 and give +inf; our serve default, T 1.0 / top-p 1.0 / no top-k, takes that path; the min_p cut limits
+      it to the candidates, about candidates / 2^24 per sampled token). `545158e5b` (`--serve` without `--chunk`
+      prefilled 1 token at a time; we always pass `--chunk`; its deeper turn-boundary checkpoint saves at most one user
+      message of re-prefill per turn, unmeasured). `f9dc280b4` (drafts beyond one verify chunk; only at `--chunk 1`).
+    - Already upstream in ncx: 2 MiB HIP VMM chunks (`ncx_elastic_hip.hpp`), AVX-512 VNNI CPU experts, RDNA3 INT8 WMMA
+      experts. The DSA top-k scratch-stride bug of decision 22 was ours (`cebd7435a`), not upstream's.
+    - Not upstream: a whole-model reference (upstream checks taps of blocks 0-4 against fp32 NumPy and KL between its
+      own engine versions), the BF16 noise-floor gates, forced routing, the top-64 quality yardstick. ncx pins at most
+      85 % of TTM's `pages_limit` (26.3 GiB here) with `cudaHostAlloc`; our engine `cudaHostRegister`s 46.2 GiB of
+      malloc'd experts on the same machine (whether ncx would gain from it is not measured).
