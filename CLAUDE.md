@@ -170,8 +170,9 @@ HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf
   the same with `quant/allocc1-3.60.sh` as the expert arguments.
 - Cold experts are split between the CPU and the PCIe stream to the GPU: prefill chunks of >= 32 tokens
   (`--stream-experts`; CPU cost per row `--stream-cpu-us` 40, `--stream-cpu-long-us` 20 from 1024 tokens) and decode /
-  MTP-verify steps (`--stream-decode-us` 50). Decode is bound by the CPU experts (RAM bandwidth): `NC_STEP_PROF=1`
-  prints the host's router wait vs CPU-expert wait. 13 CPU threads (auto) measured best; 15 is much slower. On AVX-512
+  MTP-verify steps (`--stream-decode-us` 50). `NC_STEP_PROF=1` prints the host's router wait (GPU behind) vs
+  CPU-expert wait. Since decision 23 decode is mostly GPU-bound: with no CPU `w2` work at all it is only 2-4 % faster
+  (PLAN.md decision 24), so a sparse `w2` (#10438) is not worth it here. 13 CPU threads (auto) measured best; 15 is much slower. On AVX-512
   VNNI CPUs the CPU experts use int16 activations (`nc_cpu_mxfp4_avx512.cpp`, 52-61 GB/s vs 41-49 for the fp32 AVX2
   kernel; `NC_CPU_Q16=0` switches back).
 - MTP drafts read a 32,768-row head gathered from the output matrix (`--mtp-draft-vocab`): a seed of 16,384 frequent

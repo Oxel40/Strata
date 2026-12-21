@@ -1031,3 +1031,12 @@ so the scale can be recomputed from the BF16 weights.
       `dumps/up0236/avx512-bench/`), GB/s ours / PR: K 4096: 1 token 60.4 / 59.0, 2 tokens 58.6 / 57.4, 3 tokens
       56.0 / 50.7; K 768: 58.4 / 56.8, 57.5 / 55.5, 55.6 / 45.7. Relative error against an fp64 dot: ours 3.7e-5, PR
       9.8e-3. Not taken. Only its MSVC guard (`|| defined(_MSC_VER)`) applies to us (Windows builds, not done).
+    - #10438's sparse `w2` (column-major `w2`, skipping the ReLU² zeros), ceiling measured before building it: a
+      temporary switch in a separate build (not committed) ran only the first fraction f of each CPU expert's `w2`
+      row tiles (output not meaningful), MXQ8, serve config, 300 tokens, 2 runs each, `dumps/w2keep/summary.tsv`.
+      Decode tok/s f = 1 / 0.24 (the sparse layout's bytes) / 0 (no `w2` at all), 3.5K prompt without MTP
+      59.8, 60.2 / 61.8, 61.6 / 61.8, 61.9; faked 490K without MTP 56.8, 56.8 / 57.9, 57.9 / 57.8, 57.4. With MTP 2,
+      ms per step: 3.5K 27.7, 28.1 / 27.4, 27.3 / 27.3, 27.1; 490K 30.3, 30.0 / 29.3, 29.4 / 29.1, 29.2. Per 4,000
+      MoE layers (3.5K, no MTP) CPU-expert wait falls 519 -> 239 ms but router wait (GPU behind) rises 1,290 -> 1,518
+      ms: the CPU experts are already hidden behind the GPU. Ceiling 2-4 %, not worth a layout change that also
+      needs the GPU stream and promotions to read column-major `w2`. Not taken.
