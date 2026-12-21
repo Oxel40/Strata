@@ -1040,3 +1040,23 @@ so the scale can be recomputed from the BF16 weights.
       MoE layers (3.5K, no MTP) CPU-expert wait falls 519 -> 239 ms but router wait (GPU behind) rises 1,290 -> 1,518
       ms: the CPU experts are already hidden behind the GPU. Ceiling 2-4 %, not worth a layout change that also
       needs the GPU stream and promotions to read column-major `w2`. Not taken.
+25. Full-vocabulary check against an independent implementation (2026-12-21, `dumps/fullkl/`). RX 7800 XT / 7700X /
+    64 GB, factory paused, strata.service stopped. llama.cpp `80ca635e1` (CPU build, its own NemoChonk code with the DSA
+    indexer) runs MXQ8 with `llama-perplexity -c 4096 -b 4096 --kl-divergence-base` on a corpus of the v1 quality
+    texts + `docs/NEMOCHONK.md` + `terminal/tools/quant_quality.py` (58,363 bytes, sha256 `85bbdcc2…`; 4 windows of
+    4,096 tokens, BOS first, positions 2,048-4,094 scored: 8,188 positions, every one past the indexer's 2,048).
+    The engine scores the same windows (`nc_full_kl.py prompts`) with the new `--score-full` (fp16 log-softmax rows;
+    the converter matches the F16C instruction on 98.8M values). `nc_full_kl.py compare` computes KL over the full
+    262,144-token vocabulary with llama-perplexity's convention (REF tokens with log-prob > -16, rows as stored); on
+    llama.cpp's file against itself it gives 0 and PPL 2.5693 (llama.cpp prints 2.5719 from exact logits; its file
+    stores targets below its 16-nat floor too high). KL mean / p99 / top-1 / top-5, flips where REF p >= 0.9:
+    - llama.cpp MXQ8 -> engine MXQ8 (`--promote 0`, BF16 KV): 0.00205 / 0.0254 / 98.56 % / 100.00 %, 0 of 5,164;
+    - engine official weights -> llama.cpp MXQ8: 0.00207 / 0.0250 / 98.53 % / 99.99 %, 0 of 5,168;
+    - engine official -> engine MXQ8: 0.00193 / 0.0239 / 98.45 % / 100.00 %, 0;
+    - engine official -> engine MXQ8 serve config (8-bit KV and indexer keys, promotion): 0.00193 / 0.0240 / 98.47 %;
+    - engine MXQ8 -> engine MXQ8 serve config: 0.00151 / 0.0183 / 98.73 %, 0.
+    PPL: llama.cpp 2.5693, engine MXQ8 2.5707, official 2.5722. Two implementations on the same weights differ by about
+    what KV precision and placement change inside this engine, and by about the BF16 rounding floor of M2 (0.00192
+    against fp32). The official-weights row goes through the engine's safetensors loader, not the GGUF, so a GGUF
+    conversion error shared by both engines would show there. Still open: Golden-36 (not published), vLLM itself,
+    MTP parity, and Ultra at full vocabulary (`ncx golden` keeps only 64 tokens per position).

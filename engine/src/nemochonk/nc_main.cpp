@@ -164,6 +164,8 @@ void print_usage() {
         "  --tensor-table FILE    Write a TSV of every checkpoint tensor and where it was loaded (VRAM / RAM)\n"
         "  --score IN OUT         Teacher-forced scoring: IN lines 'name<TAB>id,id,...'; OUT gets per position the target's\n"
         "                         log-prob, the argmax and the 64 most likely tokens (quant_quality.py's format) + OUT.seg.json\n"
+        "  --score-full FILE      With --score: also write every position's full log-softmax over the vocabulary (fp16,\n"
+        "                         one row per OUT line; terminal/tools/nc_full_kl.py)\n"
         "  --tokenize IN OUT      Tokenize hex-encoded texts (one per line in IN) to ids in OUT, then exit (needs only tekken.json)\n"
         "  --bench                Run official pp/tg benchmark sweep\n"
         "  --pp CSV               Prefill lengths for --bench (default: 512,2048)\n"
@@ -546,11 +548,45 @@ void nc_http_signal_handler(int) { g_nc_http_stop = 1; }
 // --score IN OUT: per position of each segment, the next token's log-probability and the 64 most likely tokens, in
 // terminal/tools/quant_quality.py's RUN.tsv format (pos, target, logp(target), argmax, logp(argmax), argmax==target,
 // logp(EOS), logp(target), 64 x id:logp; natural log), so `quant_quality.py compare REF.tsv RUN.tsv` scores a run.
-static int run_score(NcEngine& eng, const std::string& in_path, const std::string& out_path) {
+// --score-full FILE adds the whole log-softmax of every written position: "NCLP16\0\0", int32 V, int32 0, then one
+// row of V IEEE fp16 values per OUT line, in the same order (terminal/tools/nc_full_kl.py reads it).
+static uint16_t f32_to_f16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t ax = x & 0x7fffffffu;
+    if (ax >= 0x7f800000u) return (uint16_t)(sign | 0x7c00u | (ax > 0x7f800000u ? 0x200u : 0u));  // inf / nan
+    if (ax >= 0x477ff000u) return (uint16_t)(sign | 0x7c00u);                                     // overflow
+    if (ax < 0x38800000u) {                                                                        // subnormal / zero
+        if (ax < 0x33000000u) return (uint16_t)sign;
+        const uint32_t e = ax >> 23, m = (ax & 0x7fffffu) | 0x800000u;
+        const uint32_t shift = 126u - e;                                                           // 14..24
+        uint32_t h = m >> shift;
+        const uint32_t rem = m & ((1u << shift) - 1u), half = 1u << (shift - 1u);
+        if (rem > half || (rem == half && (h & 1u))) ++h;
+        return (uint16_t)(sign | h);
+    }
+    uint32_t h = ((ax - 0x38000000u) >> 13);
+    const uint32_t rem = ax & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return (uint16_t)(sign | h);
+}
+
+static int run_score(NcEngine& eng, const std::string& in_path, const std::string& out_path, const std::string& full_path) {
     std::ifstream in(in_path);
     std::ofstream out(out_path);
     if (!in || !out) { std::fprintf(stderr, "ERROR: --score cannot open %s or %s\n", in_path.c_str(), out_path.c_str()); return 1; }
     const int V = eng.config().vocab_size;
+    std::ofstream full;
+    std::vector<uint16_t> row;
+    if (!full_path.empty()) {
+        full.open(full_path, std::ios::binary);
+        if (!full) { std::fprintf(stderr, "ERROR: --score-full cannot open %s\n", full_path.c_str()); return 1; }
+        const int32_t hdr[2] = {V, 0};
+        full.write("NCLP16\0\0", 8);
+        full.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+        row.resize((size_t)V);
+    }
     constexpr int TOPK = 64;
     constexpr int EOS = 2;
     std::string segjson = "{\"segments\": [";
@@ -587,6 +623,10 @@ static int run_score(NcEngine& eng, const std::string& in_path, const std::strin
                 out << buf;
             }
             out << "\n";
+            if (full.is_open()) {
+                for (int v = 0; v < V; ++v) row[(size_t)v] = f32_to_f16((float)((double)lg[v] - lse));
+                full.write(reinterpret_cast<const char*>(row.data()), (std::streamsize)(row.size() * sizeof(uint16_t)));
+            }
             ++line_no;
         });
         std::string err;
@@ -601,12 +641,16 @@ static int run_score(NcEngine& eng, const std::string& in_path, const std::strin
     }
     segjson += "]}\n";
     std::ofstream(out_path + ".seg.json") << segjson;
+    if (full.is_open()) {
+        full.close();
+        if (!full) { std::fprintf(stderr, "ERROR: --score-full: writing %s failed\n", full_path.c_str()); return 1; }
+    }
     return 0;
 }
 
 int main(int argc, char** argv) {
     NcEngineOpts opts;
-    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path, tokenize_in, tokenize_out, score_in, score_out;
+    std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path, tokenize_in, tokenize_out, score_in, score_out, score_full;
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -711,6 +755,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-only") opts.dump_only = nx();
         else if (a == "--tokenize") { tokenize_in = nx(); tokenize_out = nx(); }
         else if (a == "--score") { score_in = nx(); score_out = nx(); }
+        else if (a == "--score-full") score_full = nx();
         else if (a == "--pp") pp_csv = nx();
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
@@ -767,7 +812,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ERROR loading engine: %s\n", err.c_str());
         return 1;
     }
-    if (!score_in.empty()) return run_score(eng, score_in, score_out);
+    if (!score_full.empty() && score_in.empty()) {
+        std::fprintf(stderr, "ERROR: --score-full needs --score\n");
+        return 1;
+    }
+    if (!score_in.empty()) return run_score(eng, score_in, score_out, score_full);
 
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {

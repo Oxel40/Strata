@@ -136,6 +136,12 @@ python3 terminal/tools/nc_tiny_model.py $N/tiny-a --tekken $N/official/tekken.js
 # llama.cpp 80ca635e1 (CPU build in $B/llama.cpp/build-cpu; converter venv $B/venv-llama) and its tap writer
 $B/venv-llama/bin/python $B/llama.cpp/convert_hf_to_gguf.py --mistral-format --outtype bf16 --outfile $N/tiny-a-gguf/tiny-a-bf16.gguf $N/tiny-a
 $B/llamacpp_ids $N/tiny-a-gguf/tiny-a-bf16.gguf 1,17,256 $N/dumps/x/llama 8        # built from terminal/ref/llamacpp_ids.cpp
+# full-vocabulary check against llama.cpp on the real model (PLAN.md decision 25; stop strata.service first, ~12 min)
+$B/llama.cpp/build-cpu/bin/llama-perplexity -m $N/quant/qs-MXQ8.gguf -f corpus.txt -c 4096 -b 4096 -ub 512 -t 8 --kl-divergence-base llama.kld
+python3 terminal/tools/nc_full_kl.py prompts llama.kld windows.txt          # the same windows, BOS first
+HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf --promote 0 --expert-profile off \
+  --ctx 8192 --score windows.txt eng.tsv --score-full eng.tsv.lp16           # 8.6 GB of fp16 rows for 4 x 4096 tokens
+python3 terminal/tools/nc_full_kl.py compare llama.kld eng.tsv              # full-vocabulary KL, top-1/5, flips, PPL
 ```
 
 ## Run Nano on this machine (decided 2026-12-19, PLAN.md decisions 15, 16, 18, 19, 20)
