@@ -1025,3 +1025,9 @@ so the scale can be recomputed from the BF16 weights.
       no tool that writes NemoChonk teacher files from the original weights: branch `nc-golden-tools` (local, from
       upstream `69332f62e`, worktree `nano-builds/up-tools`) adds the fp32 reference and `nc_golden.py`; scope issue,
       PR body and benchmark issue drafts in `dumps/up0236/` (not posted).
+    - PR #10138's AVX-512 CPU experts (head `616f12d40`, `nc_cpu_mxfp4_avx512.cpp`): the K-quant kernels are
+      bit-identical to its AVX2 ones, but its GGUF MXFP4 kernel sums in its own order and uses Q8_1 (int8) activations.
+      Microbenchmark against our int16 kernel (2 GiB of random MXFP4 rows, 13 threads, 7700X, both kernels unmodified;
+      `dumps/up0236/avx512-bench/`), GB/s ours / PR: K 4096: 1 token 60.4 / 59.0, 2 tokens 58.6 / 57.4, 3 tokens
+      56.0 / 50.7; K 768: 58.4 / 56.8, 57.5 / 55.5, 55.6 / 45.7. Relative error against an fp64 dot: ours 3.7e-5, PR
+      9.8e-3. Not taken. Only its MSVC guard (`|| defined(_MSC_VER)`) applies to us (Windows builds, not done).
