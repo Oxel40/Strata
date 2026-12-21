@@ -997,8 +997,10 @@ so the scale can be recomputed from the BF16 weights.
     - **Quality** (our yardstick: `quality/set.nc.ids.json`, 4,995 positions, top-64 KL against the official
       BF16+MXFP4 run). Ultra through `ncx golden --teacher-dir` with the reference's top-64 ids (`mk_teacher.py`,
       `golden2tsv.py`; a self-test with the reference's own numbers gives KL 8e-5, top-1 100 %, the bias from the
-      swapped-in target id): **Ultra KL 0.01370, p99 0.1323, top-1 95.58 %, PPL 3.557** against MXQ8 0.00253 / 0.0256 /
-      97.80 % / 3.538 (reference 3.537). Ultra's README gives KLD 0.0097, top-1 98.25 % on its own set (Golden-36,
+      swapped-in target id; `nc_golden.py score` on branch `nc-golden-tools` puts the displaced 64th reference token
+      back from ncx's own top 64: self-test KL 0.00000, `ultra2.tsv`): **Ultra KL 0.01366, p99 0.1323, top-1 95.58 %,
+      PPL 3.557** against MXQ8 0.00253 / 0.0256 / 97.80 % / 3.538 (reference 3.537; the reference TSV is our engine's
+      `--score` on the official weights, not the fp32 torch reference). Ultra's README gives KLD 0.0097, top-1 98.25 % on its own set (Golden-36,
       full vocabulary), not comparable to ours. Ultra's experts are 4.02 bpw (re-quantized), MXQ8 keeps the official
       MXFP4 experts.
     - Upstream PR-engine fixes since our base that apply to us: `aa4ca3ba0` (the Gumbel sampler's uniform draw can be
@@ -1012,3 +1014,14 @@ so the scale can be recomputed from the BF16 weights.
       own engine versions), the BF16 noise-floor gates, forced routing, the top-64 quality yardstick. ncx pins at most
       85 % of TTM's `pages_limit` (26.3 GiB here) with `cudaHostAlloc`; our engine `cudaHostRegister`s 46.2 GiB of
       malloc'd experts on the same machine (whether ncx would gain from it is not measured).
+    - Upstream PRs and issues (2026-12-21, last 700 PRs / 500 issues, 123 / 170 about NemoChonk; index in
+      `dumps/up0236/upstream-nemochonk-prs-issues-20261221.txt`). Duplicates of our work: the sampled-decode speedups
+      (#10363, #10407, #10473, #10496, open) and a Windows HIP port of the PR engine on an RX 7800 XT (#10287, out of
+      tree). Taken: #10408 (`--port` saves the expert profile on SIGTERM; confirmed here, the profile was never written
+      by `systemctl stop` before). #10438 (open) skips the ReLU² zeros in the CPU `w2`: measured here with a temporary
+      probe (not committed), code prompt, MXQ8: 81 % of `w2` inputs are exactly 0 in decode (84 % in prefill), but only
+      5 % of 32-blocks and 0.5 % of 128-value groups (one 64-byte line of MXFP4) are all zero, so our row-major `w2`
+      cannot skip them; it takes a column-major repack. Upstream requires Golden-36 KLD/top-1 for numerics PRs but has
+      no tool that writes NemoChonk teacher files from the original weights: branch `nc-golden-tools` (local, from
+      upstream `69332f62e`, worktree `nano-builds/up-tools`) adds the fp32 reference and `nc_golden.py`; scope issue,
+      PR body and benchmark issue drafts in `dumps/up0236/` (not posted).
