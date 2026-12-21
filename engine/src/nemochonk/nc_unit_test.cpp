@@ -9,6 +9,8 @@
 #include "nc_http_server.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <climits>
 #include <cmath>
 #include <limits>
 #include <cstdio>
@@ -2424,6 +2426,82 @@ static bool test_tekken_available_tools_placement() {
     return pass;
 }
 
+// The BPE merge before the heap: rescan every pair for the lowest rank (leftmost on a tie), then erase.
+static std::vector<int> tekken_bpe_rescan_ref(const TekkenTokenizer& tok, const std::string& piece) {
+    std::vector<int> out;
+    auto rank_of = [&](const std::string& s) {
+        auto it = tok.bytes_to_rank.find(s);
+        return it == tok.bytes_to_rank.end() ? INT_MAX : it->second;
+    };
+    if (rank_of(piece) != INT_MAX) return {tok.num_special_tokens + rank_of(piece)};
+    std::vector<std::string> parts;
+    for (char c : piece) parts.emplace_back(1, c);
+    while (parts.size() > 1) {
+        int best = INT_MAX;
+        size_t bi = 0;
+        for (size_t i = 0; i + 1 < parts.size(); ++i) {
+            const int r = rank_of(parts[i] + parts[i + 1]);
+            if (r < best) { best = r; bi = i; }
+        }
+        if (best == INT_MAX) break;
+        parts[bi] += parts[bi + 1];
+        parts.erase(parts.begin() + (ptrdiff_t)(bi + 1));
+    }
+    for (const auto& p : parts) out.push_back(tok.num_special_tokens + rank_of(p));
+    return out;
+}
+
+static bool test_tekken_bpe_heap_merge() {
+    // Synthetic vocab: the 256 bytes, every string of 2-5 chars over "ab " in a shuffled rank order,
+    // and runs of 'a' up to 64.
+    TekkenTokenizer tok;
+    std::mt19937 rng(20261221);
+    int rank = 0;
+    for (int b = 0; b < 256; ++b) tok.bytes_to_rank[std::string(1, (char)b)] = rank++;
+    std::vector<std::string> words;
+    const std::string abc = "ab ";
+    std::vector<std::string> level = {""};
+    for (int len = 1; len <= 5; ++len) {
+        std::vector<std::string> next;
+        for (const auto& w : level) for (char c : abc) next.push_back(w + c);
+        if (len >= 2) words.insert(words.end(), next.begin(), next.end());
+        level = next;
+    }
+    std::shuffle(words.begin(), words.end(), rng);
+    for (const auto& w : words) tok.bytes_to_rank.emplace(w, rank++);
+    for (int k = 6; k <= 64; ++k) tok.bytes_to_rank.emplace(std::string((size_t)k, 'a'), rank++);
+
+    auto heap_ids = [&](const std::string& s) { std::vector<int> v; tok.bpe_encode_piece(s, v); return v; };
+    int cases = 0, bad = 0;
+    std::uniform_int_distribution<int> len_d(1, 300), ch_d(0, 4);
+    const char alpha[5] = {'a', 'b', ' ', 'c', '\xc3'};
+    for (int t = 0; t < 3000; ++t, ++cases) {
+        std::string s((size_t)len_d(rng), ' ');
+        for (auto& c : s) c = alpha[ch_d(rng)];
+        bad += heap_ids(s) != tekken_bpe_rescan_ref(tok, s);
+    }
+    for (int n = 1; n <= 2000; n += (n < 200 ? 1 : 97), ++cases) {
+        bad += heap_ids(std::string((size_t)n, 'a')) != tekken_bpe_rescan_ref(tok, std::string((size_t)n, 'a'));
+        std::string ab;
+        for (int i = 0; i < n; ++i) ab += (i % 3 == 2) ? 'b' : 'a';
+        bad += heap_ids(ab) != tekken_bpe_rescan_ref(tok, ab);
+    }
+
+    // One 400,000-letter piece through encode_plain (the rescan took 42 s on the Tekken v15 vocab).
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto run = tok.encode_plain(std::string(400000, 'a'));
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::vector<std::string> by_rank((size_t)rank);
+    for (const auto& kv : tok.bytes_to_rank) by_rank[(size_t)kv.second] = kv.first;
+    std::string back;
+    for (int id : run) back += by_rank[(size_t)(id - tok.num_special_tokens)];
+    const bool run_ok = back == std::string(400000, 'a') && ms < 1000.0;
+    const bool pass = bad == 0 && run_ok;
+    std::printf("[%s] Tekken BPE heap merge == rescan on %d strings (mismatch=%d) | 400K-run: %zu ids in %.1f ms\n",
+                pass ? "PASS/CHECK" : "FAIL", cases, bad, run.size(), ms);
+    return pass;
+}
+
 static bool test_f32_to_bf16_cpu() {
     std::mt19937 rng(777);
     std::uniform_real_distribution<float> dist(-25.0f, 25.0f);
@@ -2992,6 +3070,7 @@ int main() {
     ok &= test_mtp_spec_sampling_chain();
     ok &= test_tekken_consecutive_turns();
     ok &= test_tekken_available_tools_placement();
+    ok &= test_tekken_bpe_heap_merge();
     ok &= test_http_json_escape_utf8();
     ok &= test_peer_link_decision();
     ok &= test_max_verify_drafts();
