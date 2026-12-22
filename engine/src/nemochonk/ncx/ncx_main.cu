@@ -747,6 +747,7 @@ struct Engine {
                               std::vector<std::vector<uint8_t>>* ckpt_blobs = nullptr,
                               const std::function<bool(int, int)>& layer_cb = nullptr);
     void prefill_super(const int* ids, int M_tot, bool want_last_logits);
+    bool pin_registered_tier(const std::vector<int>& ram_order, double keep_free_gib);
     void prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits);
     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
@@ -2970,6 +2971,9 @@ void Engine::setup_experts() {
     const double keep_gib = std::getenv("NCX_RAM_KEEP_GIB") ? std::atof(std::getenv("NCX_RAM_KEEP_GIB")) : (vision_loaded_cpu ? 5.0 : 2.0);
     {
         double ram_budget_gib = ram_gib;
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+        if (ram_budget_gib < 0 && !arch.integrated && pin_registered_tier(ram_order, std::max(keep_gib, 4.0))) ram_budget_gib = 0;
+#endif
         if (ram_budget_gib < 0) {
             ncx_trim_working_set();
             const double avail_gib = ncx_host_avail_bytes() / 1073741824.0;
@@ -3833,6 +3837,70 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
         }
     }
 }
+
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+// Linux AMDGPU: hipHostMalloc is limited by TTM's pages_limit (about half of the RAM), registered user memory is not. The whole RAM tier goes into one
+// anonymous mapping that is filled from the pack and then registered in 1 GiB pieces (no expert crosses a piece: a copy must stay inside one registration).
+// False (nothing kept) = the caller uses the hipHostMalloc tier + pageable overflow. NCX_PIN_REGISTER=0 turns it off.
+bool Engine::pin_registered_tier(const std::vector<int>& ram_order, double keep_free_gib) {
+    if (const char* v = std::getenv("NCX_PIN_REGISTER")) if (std::atoi(v) == 0) return false;
+    constexpr uint64_t PIECE = 1ull << 30;
+    const double budget_gib = ncx_host_avail_bytes() / 1073741824.0 - keep_free_gib;
+    if (budget_gib < 1.0) return false;
+    const uint64_t budget = (uint64_t)(budget_gib * 1073741824.0);
+    std::vector<int64_t> offsets(ram_order.size(), -1);
+    std::vector<int> pinned;
+    uint64_t off = 0, bytes = 0;
+    for (int g : ram_order) {
+        const uint64_t b = pack.experts[(size_t)g].bytes;
+        if (off / PIECE != (off + b - 1) / PIECE) off = (off / PIECE + 1) * PIECE;
+        if (off + b > budget) break;
+        offsets[(size_t)g] = (int64_t)off;
+        off += b;
+        bytes += b;
+        pinned.push_back(g);
+    }
+    if (pinned.empty()) return false;
+    const size_t len = (size_t)((off + 4095) & ~4095ull);
+    void* m = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m == MAP_FAILED) return false;
+    (void)madvise(m, len, MADV_HUGEPAGE);
+    uint8_t* base = static_cast<uint8_t*>(m);
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> th;
+    for (int t = 0; t < 16; ++t)
+        th.emplace_back([&, t]() {
+            for (size_t i = (size_t)t; i < pinned.size() && ok.load(std::memory_order_relaxed); i += 16) {
+                const ncx::Expert& x = pack.experts[(size_t)pinned[i]];
+                if (!pack.pread_all(base + offsets[(size_t)pinned[i]], x.off, x.bytes)) ok.store(false);
+            }
+        });
+    for (auto& x : th) x.join();
+    const double t0 = now_s();
+    size_t done = 0;
+    while (ok.load() && done < len) {
+        const cudaError_t e = cudaHostRegister(base + done, std::min<size_t>(PIECE, len - done), cudaHostRegisterPortable);
+        if (e != cudaSuccess) {
+            (void)cudaGetLastError();
+            std::fprintf(stderr, "[ncx] registering the RAM tier failed at %.1f of %.1f GiB (%s)\n", done / 1073741824.0, len / 1073741824.0, cudaGetErrorString(e));
+            ok.store(false);
+            break;
+        }
+        done += std::min<size_t>(PIECE, len - done);
+    }
+    if (!ok.load()) {
+        for (size_t o = 0; o < done; o += PIECE) (void)cudaHostUnregister(base + o);
+        (void)munmap(m, len);
+        return false;
+    }
+    tier.h_pin = base;
+    tier.pin_off.swap(offsets);
+    tier.pin_bytes = bytes;
+    tier.d_pin_dev = nullptr;
+    std::fprintf(stderr, "[ncx] RAM tier: %.2f GiB registered in place (%zu experts, %.1f s)\n", bytes / 1073741824.0, pinned.size(), now_s() - t0);
+    return true;
+}
+#endif
 
 bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>& chunks, bool want_last_logits,
                                   std::vector<std::vector<uint8_t>>* ckpt_blobs,
