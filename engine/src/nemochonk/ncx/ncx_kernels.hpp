@@ -58,6 +58,7 @@ void launch_gemv_q8_bf16(const int8_t* q, const float* sc, const float* xh, int 
 void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M, int N, int K, float* y, cudaStream_t st);
 bool gemv_fused_supported(int K);
 int gemv_bench_main();
+void reserve_gemm_wmma(int M, int K);  // allocate the int8 GEMM's activation buffers now instead of at the first large prefill
 void set_gemm_wmma(bool on);  // AMD: native Wave32 INT8 WMMA / RDNA2 fdot2 GEMM for M > 8 (ncx_hip_gemm.cuh)
 void set_hip_lds_tb(int mode);  // AMD: LDS-staged TB=8 multi-token decode trunk GEMV (0=off, 1=M>=2, 2=M>=1)
 bool launch_gemm_q8_wmma_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, __nv_bfloat16* y, cudaStream_t st);

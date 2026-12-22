@@ -895,7 +895,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
 #if defined(STRATA_USE_HIP)
-        static const bool serve_super_env = std::getenv("NCX_SERVE_SUPER") && std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
+        // RDNA3: on, but pp_begin only makes super-batches where the CPU does not share the cold experts of a prompt chunk
+        static const bool serve_super_env = std::getenv("NCX_SERVE_SUPER") ? std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0 : e.arch.cls == ncx::ArchClass::RDNA3;
 #else
         static const bool serve_super_env = !std::getenv("NCX_SERVE_SUPER") || std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
 #endif
@@ -1101,6 +1102,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const char* finish = "length";
         auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
         const double tg0 = now_s();
+        const long th0 = (long)e.tier.hits, tm0 = (long)e.tier.misses;  // decode only (the prefill uploads count as misses)
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
         // Speculative decode: lossless Target Direct Sample Match for sampled requests when enabled by arch default or NCX_SPEC_SAMPLED=1.
@@ -1230,6 +1232,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (look_drafted || pred_drafted)
             std::fprintf(stderr, "[ncx] spec: pred %llu/%llu accepted, lookup %llu/%llu accepted, %d tokens in %.0f ms\n", pred_accepted, pred_drafted, look_accepted, look_drafted,
                          gen_cnt, tg_ms);
+            std::fprintf(stderr, "[ncx] decode expert hits %.3f\n", (double)(e.tier.hits - th0) / std::max(1.0, (double)(e.tier.hits - th0 + e.tier.misses - tm0)));
         std::fflush(stdout);
     }
     rd.detach();

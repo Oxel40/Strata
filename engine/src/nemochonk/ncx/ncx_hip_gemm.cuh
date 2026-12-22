@@ -734,6 +734,24 @@ static int hip_arch_gen() {
     return g_hip_arch_gen;
 }
 
+// activation buffers of the int8 GEMM for M rows of K values (RDNA3 / RDNA4)
+static bool reserve_gemm_i8(int M, int K) {
+    const size_t need_a = (size_t)M * K;
+    const size_t need_s = (size_t)M * (K >> 7) * sizeof(float);
+    if (need_a <= g_ah_cap && need_s <= g_asc_cap) return true;
+    if (g_ah) cudaFree(g_ah);
+    if (g_asc) cudaFree(g_asc);
+    g_ah = nullptr; g_asc = nullptr; g_ah_cap = g_asc_cap = 0;
+    if (cudaMalloc(&g_ah, need_a) != cudaSuccess || cudaMalloc(&g_asc, need_s) != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (g_ah) { cudaFree(g_ah); g_ah = nullptr; }
+        if (g_asc) { cudaFree(g_asc); g_asc = nullptr; }
+        return false;
+    }
+    g_ah_cap = need_a; g_asc_cap = need_s;
+    return true;
+}
+
 template <int CODE, typename OutT>
 static bool launch_hip_gemm_impl(
     const void* w_raw, const float* w_sc, const uint16_t* w_sd, const uint32_t* w_su,
@@ -741,20 +759,7 @@ static bool launch_hip_gemm_impl(
     if (!g_gemm_wmma_on || M <= 8 || (K % 128) != 0 || (N % 16) != 0) return false;
     const int gen = hip_arch_gen();
     if (gen == 12 || gen == 11) {
-        const size_t need_a = (size_t)M * K;
-        const size_t need_s = (size_t)M * (K >> 7) * sizeof(float);
-        if (need_a > g_ah_cap || need_s > g_asc_cap) {
-            if (g_ah) cudaFree(g_ah);
-            if (g_asc) cudaFree(g_asc);
-            g_ah = nullptr; g_asc = nullptr; g_ah_cap = g_asc_cap = 0;
-            if (cudaMalloc(&g_ah, need_a) != cudaSuccess || cudaMalloc(&g_asc, need_s) != cudaSuccess) {
-                (void)cudaGetLastError();
-                if (g_ah) { cudaFree(g_ah); g_ah = nullptr; }
-                if (g_asc) { cudaFree(g_asc); g_asc = nullptr; }
-                return false;
-            }
-            g_ah_cap = need_a; g_asc_cap = need_s;
-        }
+        if (!reserve_gemm_i8(M, K)) return false;
         if (act) k_hip_xq_i8<true><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, g_ah, g_asc);
         else k_hip_xq_i8<false><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, clamp_scale, g_ah, g_asc);
 
@@ -789,6 +794,10 @@ static bool launch_hip_gemm_impl(
 
 }  // namespace hipgemm
 
+void reserve_gemm_wmma(int M, int K) {
+    const int gen = hipgemm::hip_arch_gen();
+    if (hipgemm::g_gemm_wmma_on && (gen == 11 || gen == 12)) (void)hipgemm::reserve_gemm_i8(M, K);
+}
 void set_gemm_wmma(bool on) { hipgemm::g_gemm_wmma_on = on ? 1 : 0; }
 bool launch_gemm_q8_wmma_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, __nv_bfloat16* y, cudaStream_t st) {
     return hipgemm::launch_hip_gemm_impl<DC_S8, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, false, 0.f, y, st);
