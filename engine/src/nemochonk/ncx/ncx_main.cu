@@ -3422,7 +3422,7 @@ bool Engine::ensure_kv_for(int tokens) {
 #endif
     const size_t need_kv = kv_arena.bytes_needed((size_t)tokens);
     if (need_kv > 0) {
-        const size_t margin = 128ull << 20;
+        static const size_t margin = (std::getenv("NCX_KV_MARGIN_MIB") ? (size_t)std::max(0, std::atoi(std::getenv("NCX_KV_MARGIN_MIB"))) : (size_t)acfg.kv_margin_mib) << 20;
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
         if (fb < need_kv + margin && r4_extra_active) {
