@@ -250,6 +250,7 @@ __global__ void __launch_bounds__(256) k_expert_w2_m(const ExpDesc* __restrict__
 
 #else
 #include "ncx_expert_grouped_hip.inc"
+#include "ncx_expert_grouped_gfx11.inc"
 #endif  // !STRATA_USE_HIP
 
 struct GroupedScratch {
@@ -385,6 +386,10 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
             int* b_s = gs.wl + 3 * stride;
             int* b_c = gs.wl + 6 * stride;
             k_group_pairs_bucket_hip<<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, b_e, b_s, b_c, stride, gs.ng);
+            if (g11_enabled()) {
+                launch_g11(tab, np, K10, clamp_scale, e8p, sc, gs.order, b_e, b_s, b_c, stride, gs.ng, g_cur_T, st);
+                return true;
+            }
             const int g0 = std::min(512, np);
             const int g1 = std::min(512, np / 17 + 1);
             const int g2 = np / 33 + 1;

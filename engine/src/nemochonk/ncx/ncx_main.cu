@@ -6447,6 +6447,13 @@ int main(int argc, char** argv) {
             double dt = now_s() - t0;
             pf.emplace_back(sz, sz / dt);
             std::fprintf(stderr, "[bench] prefill %d tokens: %.2fs = %.1f tok/s\n", sz, dt, sz / dt);
+            if (std::getenv("NCX_BENCH_HASH")) {  // FNV-1a over the last row of logits: equal hashes = bit-identical prefill
+                CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+                uint64_t fnv = 1469598103934665603ull;
+                const uint8_t* rb = reinterpret_cast<const uint8_t*>(row.data());
+                for (size_t bi = 0; bi < (size_t)VOCAB * 4; ++bi) fnv = (fnv ^ rb[bi]) * 1099511628211ull;
+                std::fprintf(stderr, "[bench] hash %016llx argmax %d\n", (unsigned long long)fnv, (int)(std::max_element(row.begin(), row.end()) - row.begin()));
+            }
             if (e.prof) { e.pflush(); std::fprintf(stderr, "[prof] prefill %d tokens (per token):\n", sz); e.pprint(sz); e.pacc.clear(); }  // sp-pp-trunk: NCX_PROF=1 also reports the prefill phases
             if (deep_decode && sz == sizes.back()) {  // NCX_BENCH_DEEP=1: keep the cache of the last prefill and decode from its end
                 CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
