@@ -5,9 +5,9 @@
 // context is 10 GiB, a 4K one 40 MiB: the arena maps only what the positions in use need, so the footprint follows the
 // context in both directions (the shrink happens in reset()). The kernels see one contiguous pointer per tensor.
 #pragma once
-#if defined(STRATA_USE_HIP)
-// AMD: the CUDA driver VMM API is not available. HIP builds use ncx_elastic_hip.hpp (ElasticBuf, NCX_ELASTIC_KV=1, self-tested: off where the chunks alias,
-// i.e. TheRock 10.2 on Windows); this stub keeps the engine code that talks to a KvArena compiling and always reports "unavailable".
+#if defined(STRATA_USE_HIP) && defined(_WIN32)
+// Windows HIP (TheRock 10.2) maps every hipMemCreate chunk to the same physical memory; ncx_elastic_hip.hpp (ElasticBuf, self-tested) is the only user of its VMM.
+// This stub keeps the engine code that talks to a KvArena compiling and always reports "unavailable".
 #include <cstddef>
 #include <cstdint>
 namespace ncx {
@@ -36,7 +36,9 @@ public:
 };
 }  // namespace ncx
 #else
+#if !defined(STRATA_USE_HIP)
 #include <cuda.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -44,9 +46,13 @@ public:
 #include <cstdio>
 #include <vector>
 
-#include "nc_elastic.hpp"  // NcVmmApi (driver entry points resolved at run time, no -lcuda)
+#include "nc_elastic.hpp"  // NcVmmApi (driver entry points resolved at run time, no -lcuda; on Linux HIP the same calls through hipMem*)
 
 namespace ncx {
+
+#if defined(STRATA_USE_HIP)
+using namespace strata::nemochonk;  // CUdeviceptr, CUmemAllocationProp ... of the HIP mapping in nc_elastic.hpp
+#endif
 
 class KvArena {
 public:
@@ -246,4 +252,4 @@ private:
 };
 
 }  // namespace ncx
-#endif  // STRATA_USE_HIP
+#endif  // STRATA_USE_HIP && _WIN32

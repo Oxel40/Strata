@@ -452,9 +452,14 @@ static NcKvType parse_kv_type() {
 }
 static bool want_elastic_kv_budget(double budget_gib, int ctx) {
 #if defined(STRATA_USE_HIP)
+    // the HIP plan and the ElasticBuf path (Windows, integrated) follow Engine::elastic_kv; this is the arena path (Linux, discrete): KV memory taken from the hot slots on demand
     (void)budget_gib; (void)ctx;
+#if defined(_WIN32)
+    return false;
+#else
     const char* ek = std::getenv("NCX_ELASTIC_KV");
-    return ek != nullptr && std::atoi(ek) != 0;
+    return ek == nullptr || std::atoi(ek) != 0;
+#endif
 #else
     if (const char* ek = std::getenv("NCX_ELASTIC_KV")) return std::atoi(ek) != 0;
     // Auto-enable CUDA VMM elastic KV on <=24.5 GiB cards (8-24 GB pool cards) OR whenever ctx > 131072
@@ -738,6 +743,9 @@ struct Engine {
                || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2;
     }
     int idx_tile() const {
+#if defined(STRATA_USE_HIP)
+        if (arch.cls == ncx::ArchClass::RDNA3) return IDX_TILE;  // the WMMA scorer needs 16 rows and is best from 64: 128 MiB at 1M positions give 32 rows there, 64 at 512K
+#endif
         if (max_ctx >= 524288) return 8;
         if (max_ctx >= 262144) return 16;
         return IDX_TILE;
@@ -1559,7 +1567,7 @@ struct Engine {
         const size_t kv_rb = nc_kv_row_bytes(ATT_HD, kv_type);
         const double kv_full_bytes = ndsa * (double)max_ctx * (double)(2 * kv_rb + (size_t)IDX_HD * 2);
 #if defined(STRATA_USE_HIP)
-        const bool elastic_plan = elastic_kv;
+        const bool elastic_plan = elastic_kv || kv_elastic || (!arch_ready && want_elastic_kv_budget(budget, max_ctx));
 #else
         const bool elastic_plan = kv_elastic || want_elastic_kv_budget(budget, max_ctx);
 #endif
@@ -1791,8 +1799,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #else
             const bool allow_vmm_probe = (ek_val >= 2) || (ek_val == 1 && !arch.integrated);
 #endif
-            elastic_kv = allow_vmm_probe && ncx::ElasticBuf::supported(0);
-            std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
+            if (!arch.integrated && want_elastic_kv_budget(0, ctx) && ncx::ElasticBuf::supported(0)) kv_elastic = kv_arena.init(0, (size_t)ctx);
+            elastic_kv = !kv_elastic && allow_vmm_probe && ncx::ElasticBuf::supported(0);
+            std::fprintf(stderr, "[ncx] KV cache: %s\n", kv_elastic ? "elastic (mapped as the context grows, the memory comes from the hot expert slots; NCX_ELASTIC_KV=0 turns it off)" : elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
         }
 #endif
         const double plan_base_gib = std::min((double)tb0, (double)fb0 + 0.78 * 1073741824.0) / 1073741824.0;
@@ -1812,6 +1821,12 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #endif
         // Safe bounded long-context adaptation (128K/256K/512K/1M on 12-32 GB cards): if plain KV + scratch would starve the expert pool,
         // automatically step down KV precision (BF16 -> Q8_0 -> Q4_0 unless --kv or NCX_KV_TYPE is pinned) and/or clamp Tmax before allocating.
+        // elastic KV is not in the plan's fixed part: when a full context in BF16 would take nearly the whole expert pool, the 8-bit cache is used from the start
+        if (kv_elastic && !kv_pinned && kv_type == NcKvType::BF16 && !p.full && p.kv_max > 0.7 * p.experts) {
+            kv_type = NcKvType::Q8_0;
+            std::fprintf(stderr, "[ncx] context %dK: a full BF16 KV cache (%.1f GiB) would leave too few hot experts: 8-bit KV cache (--kv bf16 keeps BF16)\n", max_ctx / 1024, p.kv_max);
+            p = plan(plan_base_gib, vram_cap_gib);
+        }
         auto plan_tight = [&](const Plan& q) {
             return !q.full && (q.nslots < MIN_POOL_SLOTS || q.experts < 0.35);
         };
@@ -3380,6 +3395,9 @@ void Engine::restore_hot_pool_after_kv() {
 
 bool Engine::ensure_kv_for(int tokens) {
     if (!kv_elastic) return true;
+#if defined(STRATA_USE_HIP)
+    tokens = std::min(max_ctx, tokens + 4096);  // some attention / indexer kernels read whole tiles past the last valid position (masked): those rows must be mapped
+#endif
     const size_t need_kv = kv_arena.bytes_needed((size_t)tokens);
     if (need_kv > 0) {
         const size_t margin = 128ull << 20;
@@ -5126,7 +5144,8 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
-    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st)) &&
+        !(mqa_wr && kv_type == NcKvType::Q8_0 && T > 8 && ncx::launch_mqa_prefill_q8(d_dsa_q, d.kc, d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",

@@ -5,41 +5,10 @@
 #pragma once
 
 #if defined(STRATA_USE_HIP)
-#include <cstdint>
-#include <vector>
-
-namespace strata::nemochonk {
-
-// CUDA VMM (--elastic) is not yet wired for HIP; return unsupported cleanly so HIP builds do not require <cuda.h>.
-inline uint64_t nc_vmm_granularity(int) { return 0; }
-inline uint64_t nc_vmm_chunk_new(int, uint64_t) { return 0; }
-inline void nc_vmm_chunk_free(uint64_t) {}
-
-class NcVmmRange {
-public:
-    NcVmmRange() = default;
-    ~NcVmmRange() = default;
-    NcVmmRange(const NcVmmRange&) = delete;
-    NcVmmRange& operator=(const NcVmmRange&) = delete;
-    NcVmmRange(NcVmmRange&&) noexcept = default;
-    NcVmmRange& operator=(NcVmmRange&&) noexcept = default;
-    bool reserve(int, uint64_t) { return false; }
-    void release() {}
-    uint8_t* base() const { return nullptr; }
-    uint64_t granularity() const { return 0; }
-    int64_t chunks() const { return 0; }
-    bool mapped(int64_t) const { return false; }
-    int64_t mapped_prefix() const { return 0; }
-    uint64_t mapped_bytes() const { return 0; }
-    uint64_t unmap(int64_t) { return 0; }
-    template <class TakeFn>
-    bool map_range(int64_t, int64_t, TakeFn&&) { return false; }
-};
-
-}  // namespace strata::nemochonk
+#include <hip/hip_runtime.h>
 #else
-
 #include <cuda.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -49,6 +18,61 @@ public:
 
 namespace strata::nemochonk {
 
+#if defined(STRATA_USE_HIP)
+// HIP: the same VMM calls through HIP's virtual memory API (hipMemCreate / hipMemAddressReserve / hipMemMap /
+// hipMemSetAccess). The CUDA driver names the code below uses are mapped here; addresses and handles are carried as
+// 64-bit integers as on CUDA. No entry-point query: the functions are linked directly.
+using CUresult = hipError_t;
+using CUdevice = int;
+using CUdeviceptr = unsigned long long;
+using CUmemGenericAllocationHandle = unsigned long long;
+using CUmemAllocationProp = hipMemAllocationProp;
+using CUmemAccessDesc = hipMemAccessDesc;
+#ifndef CUDA_SUCCESS
+#define CUDA_SUCCESS hipSuccess
+#endif
+constexpr hipDeviceAttribute_t CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED = hipDeviceAttributeVirtualMemoryManagementSupported;
+constexpr hipMemAllocationType CU_MEM_ALLOCATION_TYPE_PINNED = hipMemAllocationTypePinned;
+constexpr hipMemLocationType CU_MEM_LOCATION_TYPE_DEVICE = hipMemLocationTypeDevice;
+constexpr hipMemAllocationGranularity_flags CU_MEM_ALLOC_GRANULARITY_MINIMUM = hipMemAllocationGranularityMinimum;
+constexpr hipMemAccessFlags CU_MEM_ACCESS_FLAGS_PROT_READWRITE = hipMemAccessFlagsProtReadWrite;
+
+struct NcVmmApi {
+    bool ok = true;
+    static void* va(CUdeviceptr p) { return reinterpret_cast<void*>((uintptr_t)p); }
+    static hipMemGenericAllocationHandle_t hh(CUmemGenericAllocationHandle h) {
+        return reinterpret_cast<hipMemGenericAllocationHandle_t>((uintptr_t)h);
+    }
+    static CUresult dev_attr(int* v, hipDeviceAttribute_t attr, CUdevice dev) { return hipDeviceGetAttribute(v, attr, dev); }
+    static CUresult get_gran(size_t* g, const CUmemAllocationProp* prop, hipMemAllocationGranularity_flags f) {
+        return hipMemGetAllocationGranularity(g, prop, f);
+    }
+    static CUresult reserve(CUdeviceptr* p, size_t size, size_t align, CUdeviceptr addr, unsigned long long flags) {
+        void* q = nullptr;
+        const hipError_t e = hipMemAddressReserve(&q, size, align, va(addr), flags);
+        *p = (CUdeviceptr)(uintptr_t)q;
+        return e;
+    }
+    static CUresult free_va(CUdeviceptr p, size_t size) { return hipMemAddressFree(va(p), size); }
+    static CUresult create(CUmemGenericAllocationHandle* h, size_t size, const CUmemAllocationProp* prop, unsigned long long flags) {
+        hipMemGenericAllocationHandle_t q = nullptr;
+        const hipError_t e = hipMemCreate(&q, size, prop, flags);
+        *h = (CUmemGenericAllocationHandle)(uintptr_t)q;
+        return e;
+    }
+    static CUresult release(CUmemGenericAllocationHandle h) { return hipMemRelease(hh(h)); }
+    static CUresult map(CUdeviceptr p, size_t size, size_t off, CUmemGenericAllocationHandle h, unsigned long long flags) {
+        return hipMemMap(va(p), size, off, hh(h), flags);
+    }
+    static CUresult unmap(CUdeviceptr p, size_t size) { return hipMemUnmap(va(p), size); }
+    static CUresult access(CUdeviceptr p, size_t size, const CUmemAccessDesc* d, size_t n) { return hipMemSetAccess(va(p), size, d, n); }
+
+    static const NcVmmApi& get() {
+        static NcVmmApi a;
+        return a;
+    }
+};
+#else
 struct NcVmmApi {
     bool ok = false;
     decltype(&cuDeviceGetAttribute)          dev_attr = nullptr;
@@ -98,6 +122,7 @@ struct NcVmmApi {
         return a;
     }
 };
+#endif
 
 inline uint64_t nc_vmm_granularity(int dev_id) {
     const auto& a = NcVmmApi::get();
@@ -111,6 +136,13 @@ inline uint64_t nc_vmm_granularity(int dev_id) {
     prop.location.id = dev_id;
     size_t g = 0;
     if (a.get_gran(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || g == 0) return 0;
+#if defined(STRATA_USE_HIP)
+    // ROCm reports a 4 KiB minimum, but every hipMemCreate takes at least 2 MiB of VRAM (measured on gfx1101,
+    // ROCm 10.2: 1,000 creates of 4 KiB use 2,000 MiB). Chunks of the reported minimum made --elastic's KV and expert
+    // pools cost 512x their size; use 2 MiB chunks, CUDA's usual minimum.
+    const size_t hip_chunk = (size_t)2 << 20;
+    if (g < hip_chunk) g = ((hip_chunk + g - 1) / g) * g;
+#endif
     return (uint64_t)g;
 }
 
@@ -251,4 +283,3 @@ private:
 };
 
 }  // namespace strata::nemochonk
-#endif  // !STRATA_USE_HIP
