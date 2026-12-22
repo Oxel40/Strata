@@ -2870,7 +2870,7 @@ void Engine::setup_experts() {
         int thr = cpu_threads;
         if (thr < 0) {
             const unsigned hc = std::thread::hardware_concurrency();
-            thr = (hc >= 8) ? (int)std::min<unsigned>(16, std::max(4u, hc / 2)) : 0;
+            thr = (hc >= 8) ? (int)std::min<unsigned>(16, std::max(4u, acfg.cpu_smt ? hc * 3 / 4 : hc / 2)) : 0;
         }
         if (cpu_threads < 0 && thr == 0 && acfg.cpu_on_pool_frac > 0 && (double)tier.nslots < acfg.cpu_on_pool_frac * (double)total_experts) thr = (int)std::min<unsigned>(8, std::max(1u, std::thread::hardware_concurrency()));  // sp-fleet: Turing with a small pool
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
@@ -2921,6 +2921,7 @@ void Engine::setup_experts() {
             (void)cudaGetLastError();
         }
 #endif
+        if (const char* v = std::getenv("NCX_CPU_THREADS")) { if (cpu_threads < 0 && thr > 0) thr = std::max(1, std::atoi(v)); }  // another count than the automatic one, still timed against the copies
         // Ampere class: when the pool already holds a large share of the experts the PCIe copy path is faster than computing the misses on the CPU (3090: 90.7 vs 83.7-85.5 tok/s)
         if (!cpu_explicit && acfg.cpu_off_pool_frac > 0 && (double)tier.nslots >= acfg.cpu_off_pool_frac * (double)total_experts) thr = 0;
         if (probe_thr > 0 && link_gbs <= 0.0) {
@@ -4755,7 +4756,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (use_cpu_pp && !missing.empty()) {
         // The slab copies are the bottleneck of a short chunk, and most cold experts serve a few rows of it. Fewest rows first, experts go to the CPU as long as
         // it would be done before the remaining copies are.
-        static const double row_cost = std::getenv("NCX_PP_CPU_ROW") ? std::atof(std::getenv("NCX_PP_CPU_ROW")) : 0.6;  // a further row of the same expert, relative to the first
+        static const double row_cost = std::getenv("NCX_PP_CPU_ROW") ? std::atof(std::getenv("NCX_PP_CPU_ROW")) : 0.2;  // a further row of the same expert, relative to the first (0.1-1.0 measured, 64-4096 tokens)
         std::vector<int> ord(missing);
         std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return by_e[(size_t)a].size() < by_e[(size_t)b].size(); });
         double t_link = 0, t_cpu = 0;

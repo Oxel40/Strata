@@ -70,6 +70,7 @@ struct ArchConfig {
     double reserve_gib = 0.375; // VRAM kept free beyond the plan
     int kv_margin_mib = 128;    // VRAM kept free when the elastic KV cache grows
     // --- drafting policy ---
+    bool cpu_smt = false;              // CPU experts on 3/4 of the hardware threads instead of half
     bool pp_cpu_experts = false;       // prompt chunks: the cold experts with the fewest rows run on the CPU beside the slab copies (needs the same start-up timing)
     bool spec_cpu_experts = false;     // verify windows compute misses on the CPU when the start-up timing found the CPU faster than the slab copies (the text can differ from plain decode in the last bits)
     bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
@@ -345,6 +346,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.default_tmax = 1024;     // RX 7900 XT 20 GB A/B: tmax 1024 + borrowed PP chunk 4096 -> 1042 PP & 63.4 decode
             k.spec_mtp = true;         // Fast Partial-MTP w/ hipGraph: Compact 49.1 -> 63.3 tok/s (x1.29, 4/4 identical, draft -17%)
             k.pp_cpu_experts = true;
+            k.cpu_smt = true;           // 7700X (8 cores / 16 threads), 12 vs 8 threads, 4 interleaved pairs of 9 prompts: decode +3-4 % each time, prefill the same
 #if !defined(_WIN32)
             // RX 7800 XT with a desktop on it: below about 100 MiB free, amdgpu evicts this process's queues every few seconds (evicted_ms in /sys/class/kfd/kfd/proc):
             // 50K prompt 32 s with 384 / 128 MiB, 27 s with 640 / 384 and with 768 / 512
