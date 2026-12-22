@@ -257,6 +257,10 @@ static int default_mtp_hot_experts(double budget_gib) {
         const int n = std::atoi(v);
         return (n <= 0 || n >= NEXP) ? NEXP : n;
     }
+#if defined(STRATA_USE_HIP)
+    // RX 7800 XT 16 GB, Ultra, 5 prompts: all 512 draft experts + top-10 73.2 tok/s (1.75 tokens per window) vs hot-64 + top-6 66.5 (1.52), 0.7 GiB of hot slots included
+    if (budget_gib >= 15.0) return NEXP;
+#endif
     return (budget_gib >= 22.0) ? NEXP : 64;
 }
 
@@ -1623,6 +1627,7 @@ struct Engine {
         if (!cpool || (cpu_max_pinned <= 0 && cpu_max_pageable <= 0)) return false;
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");
         if (cpu_threads > 0 || (cpu_env && std::atoi(cpu_env) > 0)) return true;
+        if (acfg.spec_cpu_experts && cpu_calib && cpu_max_pinned > 0) return true;  // this host's CPU was timed as faster than the slab copies
         const double link_cut = acfg.cpu_off_link_gbs > 0.f ? (double)acfg.cpu_off_link_gbs : 18.0;
         return link_gbs > 0.0 && link_gbs < link_cut;
     }
@@ -3201,7 +3206,9 @@ void Engine::setup_experts() {
                 const double t_copy3 = bytes / (link_gbs * 1e9);
                 const bool fast_cpu = t_cpu3 <= cpu_calib_ratio * t_copy3;
                 cpu_max_pageable = 4;
-                cpu_max_pinned = fast_cpu ? 4 : 0;
+                // a CPU clearly faster than the copies takes nearly all misses, also those of a 2-4 row verify window (RX 7800 XT + 7700X, ratio 0.68, 3 prompts with DMTP-5:
+                // 4 -> 76.0, 6 -> 80.8, 8 -> 83.0, 12 -> 87.0, 30 -> 87.4 tok/s; one row has at most 10 misses)
+                cpu_max_pinned = t_cpu3 <= 0.8 * t_copy3 ? 12 : fast_cpu ? 4 : 0;
                 promo_budget = 2;
                 std::fprintf(stderr, "[ncx] CPU expert timing: 1 job %.0f us, %d jobs %.0f us vs %d slab copies %.0f us (%.1f MiB at %.1f GB/s): split cpu_max_pinned=%d cpu_max_pageable=%d\n",
                              1e6 * t_cpu1, NJ, 1e6 * t_cpu3, NJ, 1e6 * t_copy3, bytes / 1048576.0, link_gbs, cpu_max_pinned, cpu_max_pageable);
@@ -6071,7 +6078,7 @@ int main(int argc, char** argv) {
             if (tot_p > 0.0) covered_hit = res_p / tot_p;
             if (loc_tot_p > 0.0) local_covered_hit = loc_res_p / loc_tot_p;
         }
-        g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered_hit >= 0.40 ? 1 : 0) : ((covered_hit >= 0.40 || (!e.cpool && e.acfg.spec_mtp)) ? 1 : 0));
+        g_serve_spec = spec_arg >= 0 ? spec_arg : (e.peer_pool ? (local_covered_hit >= 0.40 ? 1 : 0) : ((covered_hit >= 0.40 || (!e.cpool && e.acfg.spec_mtp) || (e.mtp.loaded && e.acfg.spec_mtp && e.spec_allow_cpu_experts())) ? 1 : 0));
         if (g_serve_spec) gdp_hist_setup(e);
         if (conv_cache_mib_arg < 0) {
             // P09: auto RAM conversation cache (matching core/conversation_memory.hpp:140-148: 40% of free RAM up to 8 GiB, smaller on UMA, off below 1 GiB).
