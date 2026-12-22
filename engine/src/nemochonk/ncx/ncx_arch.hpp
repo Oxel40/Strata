@@ -69,6 +69,7 @@ struct ArchConfig {
     int scratch_min = 16, scratch_max = 128;  // ... clamped to [min, max] slots
     double reserve_gib = 0.375; // VRAM kept free beyond the plan
     // --- drafting policy ---
+    bool pp_cpu_experts = false;       // prompt chunks: the cold experts with the fewest rows run on the CPU beside the slab copies (needs the same start-up timing)
     bool spec_cpu_experts = false;     // verify windows compute misses on the CPU when the start-up timing found the CPU faster than the slab copies (the text can differ from plain decode in the last bits)
     bool drafting_default_on = false;  // DMTP-5 is off by default until it measures faster than plain decode on this class
     // sp-draft: lossless speculative decode of `ncx serve` (verify windows, greedy output identical to plain). Lookup / predicted-output drafts are
@@ -342,6 +343,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.hip_lds_tb = false;      // gfx11 A/B: non-LDS path faster than LDS TB=8 on RDNA3
             k.default_tmax = 1024;     // RX 7900 XT 20 GB A/B: tmax 1024 + borrowed PP chunk 4096 -> 1042 PP & 63.4 decode
             k.spec_mtp = true;         // Fast Partial-MTP w/ hipGraph: Compact 49.1 -> 63.3 tok/s (x1.29, 4/4 identical, draft -17%)
+            k.pp_cpu_experts = true;
             k.spec_cpu_experts = true;  // RX 7800 XT + 7700X, 5 prompts with DMTP-5: 66.5 vs 51.0 tok/s
             k.spec_sampled = true;
             k.spec_gate = 0.0;

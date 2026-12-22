@@ -1064,7 +1064,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             e.forward(ids.data() + o, T);
             if (mtp_live) mtp_prefill_chunk(e, ids.data(), o, T, n, have_prev);
             o += T;
-            if (o == n) e.logits(T - 1, 1);
+            if (o == n) { e.logits(T - 1, 1); CK(cudaStreamSynchronize(e.st)); }
             if (o < n && (o % 4096 == 0 || o == pre_tail)) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
             const double nw = now_s();
             if (nw - last_pp > 0.25 || o == n) {

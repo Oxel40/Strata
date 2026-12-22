@@ -622,6 +622,9 @@ struct Engine {
     std::vector<float> pp_heat;
     double pp_heat_w = 0;
     void pp_ids_absorb();
+    void pp_heat_add(const int32_t* ids, int moe_layer, int n);
+    void pp_heat_age(int n);
+    std::vector<float> pp_row_w;
     void pp_place_by_heat(std::vector<int>& gs, std::vector<int>& slots, double prefill_s);
     uint8_t* pp_arena = nullptr;
     double pp_t_begin = 0, pp_t_end = 0;
@@ -870,6 +873,9 @@ struct Engine {
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
     bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
+    static constexpr int PP_CPU_JOBS = 4096;  // CPU (expert, row) pairs of one layer of a prompt chunk
+    bool pp_cpu = false;                      // buffers for them exist
+    double cpu_job_s = 0, link_s_per_byte = 0;  // start-up timing: one CPU expert row, the slab copies
     std::vector<uint16_t> h_lat;
     std::vector<float> h_zf, h_ycpu;
     float* d_ycpu = nullptr;
@@ -2959,16 +2965,18 @@ void Engine::setup_experts() {
         if (cpu_env) thr = std::atoi(cpu_env);
         if (const char* v = std::getenv("NCX_CPU_ADMIT")) cpu_admit = std::max(1, std::atoi(v));
         if (thr > 0) {
+            pp_cpu = acfg.pp_cpu_experts && !peer && !(std::getenv("NCX_PP_CPU") && std::atoi(std::getenv("NCX_PP_CPU")) == 0);
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
-            h_lat.assign(cpu_t * LAT, 0);
-            h_zf.assign(cpu_t * LAT, 0.f);
-            h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
+            const size_t cpu_rows = pp_cpu ? (size_t)std::max(Tmax, pp_max) : cpu_t, cpu_pairs = pp_cpu ? std::max<size_t>(PP_CPU_JOBS, cpu_t * TOPK) : cpu_t * TOPK;
+            h_lat.assign(cpu_rows * LAT, 0);
+            h_zf.assign(cpu_rows * LAT, 0.f);
+            h_ycpu.assign(cpu_pairs * LAT, 0.f);
             // P13 (#11142): pin h_lat and h_ycpu on BOTH CUDA and HIP so async D2H/H2D never stalls the host thread.
             (void)cudaHostRegister(h_lat.data(), h_lat.size() * 2, cudaHostRegisterPortable);
             (void)cudaHostRegister(h_ycpu.data(), h_ycpu.size() * 4, cudaHostRegisterPortable);
-            d_ycpu = dalloc<float>(cpu_t * TOPK * LAT);
-            d_cpidx = dalloc<int>(cpu_t * TOPK);
+            d_ycpu = dalloc<float>(cpu_pairs * LAT);
+            d_cpidx = dalloc<int>(cpu_pairs);
             if (cpu_mapped) {
                 const size_t nm = (size_t)8 * TOPK;
                 if (cudaHostAlloc((void**)&h_ycpu_m, nm * LAT * 4, cudaHostAllocMapped) != cudaSuccess || cudaHostGetDevicePointer((void**)&d_ycpu_m, h_ycpu_m, 0) != cudaSuccess ||
@@ -3232,6 +3240,8 @@ void Engine::setup_experts() {
                 const double t_cpu1 = ts1[ts1.size() / 2];
                 const double t_copy3 = bytes / (link_gbs * 1e9);
                 const bool fast_cpu = t_cpu3 <= cpu_calib_ratio * t_copy3;
+                cpu_job_s = t_cpu3 / NJ;
+                link_s_per_byte = 1.0 / (link_gbs * 1e9);
                 cpu_max_pageable = 4;
                 // a CPU clearly faster than the copies takes nearly all misses, also those of a 2-4 row verify window (RX 7800 XT + 7700X, ratio 0.68, 3 prompts with DMTP-5:
                 // 4 -> 76.0, 6 -> 80.8, 8 -> 83.0, 12 -> 87.0, 30 -> 87.4 tok/s; one row has at most 10 misses)
@@ -3494,7 +3504,9 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     // Layer-major multi-chunk super-batch sizing (S = 1..max_S chunks of T tokens)
     // P07: only reserve/evict super_T buffers when allow_super is true (prefill_prompt / P15 serve super-batch).
     // P15: raise borrow share on 8 GB cards to 0.78 (MAX=32768) so S=7..8 unlocks +31..59% 64K prefill instead of regressing at 0.35 (S=1).
-    const bool lm_env = !std::getenv("NCX_PP_LM") || std::atoi(std::getenv("NCX_PP_LM")) != 0;
+    // Layer-major super-batches save uploads. Where the CPU takes the experts with few rows of a chunk (use_cpu_pp) single chunks are not held up by the uploads and are
+    // faster at every length (RX 7800 XT + 7700X, 5K-31K prompts: 1910 vs 1675 tok/s), and they borrow fewer hot slots.
+    const bool lm_env = std::getenv("NCX_PP_LM") ? std::atoi(std::getenv("NCX_PP_LM")) != 0 : !(cpool && pp_cpu && cpu_job_s > 0);
     const size_t n_moe = pack.moe_ids.size();
     const int nscr_total = tier.nscratch + std::max(0, stage_n);
     const int pf_half_est = std::max(1, nscr_total / 2);
@@ -3678,23 +3690,29 @@ void Engine::pp_ids_absorb() {
     CK(cudaEventSynchronize(ev_pp_ids));
     const int n = pp_ids_n;
     pp_ids_n = 0;
+    pp_heat_age(n);
+    const int layers = (int)(pp_heat.size() / NEXP);
+    for (int m = 0; m < layers; ++m) pp_heat_add(h_pp_ids + (size_t)m * PP_IDS_WIN * TOPK, m, n);
+}
+
+// n new tokens: the older counts fade, pp_row_w = the weights of the new ones
+void Engine::pp_heat_age(int n) {
     static const double hl = std::getenv("NCX_PP_HEAT_HL") ? std::max(1.0, std::atof(std::getenv("NCX_PP_HEAT_HL"))) : 1024.0;
     const float old = (float)std::exp2(-(double)n / hl);
     for (float& h : pp_heat) h *= old;
     pp_heat_w *= old;
-    std::vector<float> w((size_t)n);
-    for (int t = 0; t < n; ++t) { w[(size_t)t] = (float)std::exp2(-(double)(n - 1 - t) / hl); pp_heat_w += w[(size_t)t]; }
-    const int layers = (int)(pp_heat.size() / NEXP);
-    for (int m = 0; m < layers; ++m) {
-        const int32_t* ids = h_pp_ids + (size_t)m * PP_IDS_WIN * TOPK;
-        float* ph = pp_heat.data() + (size_t)m * NEXP;
-        for (int t = 0; t < n; ++t)
-            for (int k = 0; k < TOPK; ++k) { const int e = ids[(size_t)t * TOPK + k]; if (e >= 0 && e < NEXP) ph[e] += w[(size_t)t]; }
-    }
+    pp_row_w.resize((size_t)n);
+    for (int t = 0; t < n; ++t) { pp_row_w[(size_t)t] = (float)std::exp2(-(double)(n - 1 - t) / hl); pp_heat_w += pp_row_w[(size_t)t]; }
+}
+void Engine::pp_heat_add(const int32_t* ids, int moe_layer, int n) {
+    float* ph = pp_heat.data() + (size_t)moe_layer * NEXP;
+    for (int t = 0; t < n; ++t)
+        for (int k = 0; k < TOPK; ++k) { const int e = ids[(size_t)t * TOPK + k]; if (e >= 0 && e < NEXP) ph[e] += pp_row_w[(size_t)t]; }
 }
 
 // The slots borrowed by the prefill have to be written again anyway: put the experts the prompt used most into them (on entry gs / slots hold the previous
-// owners), then exchange the coldest other slots against hotter experts, at most NCX_PP_HEAT_SWAP (default 0.02) of the prefill time in copies.
+// owners). NCX_PP_HEAT_SWAP=x also exchanges the coldest other slots against hotter experts, for up to x of the prefill time in copies; off by default: on
+// 8K-16K prompts with 200 generated tokens the better hit rate (0.786 vs 0.779) did not pay for the copies.
 // The decode heat starts from the same counts, on the scale it settles at (64-row windows, decay 0.75).
 void Engine::pp_place_by_heat(std::vector<int>& gs, std::vector<int>& slots, double prefill_s) {
     for (size_t i = 0; i < tier.heat.size(); ++i) tier.heat[i] = 0.25f * std::min(2.0f, std::max(0.05f, pack.experts[i].p_hit * 25.0f)) + (float)(192.0 * pp_heat[i] / pp_heat_w);
@@ -3730,7 +3748,7 @@ void Engine::pp_place_by_heat(std::vector<int>& gs, std::vector<int>& slots, dou
         put(g, it->second);
         open.erase(it);
     }
-    static const double swap_frac = std::getenv("NCX_PP_HEAT_SWAP") ? std::atof(std::getenv("NCX_PP_HEAT_SWAP")) : 0.02;
+    static const double swap_frac = std::getenv("NCX_PP_HEAT_SWAP") ? std::atof(std::getenv("NCX_PP_HEAT_SWAP")) : 0.0;
     double budget = swap_frac * prefill_s * (link_gbs > 1.0 ? link_gbs : 12.0) * 1e9;
     std::vector<std::pair<double, int>> cold;  // (heat density, slot) of the slots that were not borrowed
     for (int s = 0; s < tier.nhot_active; ++s) if (!written[(size_t)s] && tier.slot_g[(size_t)s] >= 0) cold.push_back({dens(tier.slot_g[(size_t)s]), s});
@@ -4637,6 +4655,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     const int P = T * TOPK;
     const bool decode_like = (T <= 8);
     const bool use_cpu = cpool && decode_like && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0);  // nc-fastmtp: off while drafting
+    const bool use_cpu_pp = cpool && pp_cpu && !decode_like && cpu_job_s > 0 && T <= (int)(h_lat.size() / LAT);
     const double ht_a = prof ? now_s() : 0;
     if (phase != 3 && phase != 5) {
         if ((size_t)l.moe_slot < promo_pending.size() && promo_pending[(size_t)l.moe_slot]) {
@@ -4648,7 +4667,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        if (use_cpu || use_cpu_pp) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
 #if defined(STRATA_USE_HIP)
@@ -4697,6 +4716,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         for (int e : pp.touched) tier.heat[(size_t)(base_g + e)] += 1.0f;
     }
+    if (!decode_like && pp_on && h_pp_ids) {  // the prompt's router choices for pp_place_by_heat
+        if (l.moe_slot == 0) pp_heat_age(T);
+        if (pp_row_w.size() == (size_t)T) pp_heat_add(h_ids, l.moe_slot, T);
+    }
     std::vector<int> resident, missing, cpu_list;
     if (use_cpu && async_promo) {
         std::vector<int> non_pinned, pinned_miss;
@@ -4727,6 +4750,32 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             // a miss: computed in place on the CPU from the RAM slab; an expert that keeps missing is promoted into VRAM
             if (use_cpu && ++tier.miss_heat[(size_t)(base_g + e)] < cpu_admit) cpu_list.push_back(e);
             else { missing.push_back(e); if (use_cpu) tier.miss_heat[(size_t)(base_g + e)] = 0; }
+        }
+    }
+    if (use_cpu_pp && !missing.empty()) {
+        // The slab copies are the bottleneck of a short chunk, and most cold experts serve a few rows of it. Fewest rows first, experts go to the CPU as long as
+        // it would be done before the remaining copies are.
+        static const double row_cost = std::getenv("NCX_PP_CPU_ROW") ? std::atof(std::getenv("NCX_PP_CPU_ROW")) : 0.6;  // a further row of the same expert, relative to the first
+        std::vector<int> ord(missing);
+        std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return by_e[(size_t)a].size() < by_e[(size_t)b].size(); });
+        double t_link = 0, t_cpu = 0;
+        for (int e : missing) t_link += pack.experts[(size_t)(base_g + e)].bytes * link_s_per_byte;
+        size_t jobs = 0;
+        for (int e : ord) {
+            const int g = base_g + e;
+            const size_t n = by_e[(size_t)e].size();
+            const double c = cpu_job_s * (1.0 + row_cost * (double)(n - 1)), k = pack.experts[(size_t)g].bytes * link_s_per_byte;
+            if (source_home(g) == HOME_PACK) continue;
+            if (t_cpu + c > t_link - k || jobs + n > (size_t)PP_CPU_JOBS) break;
+            t_cpu += c;
+            t_link -= k;
+            jobs += n;
+            cpu_list.push_back(e);
+        }
+        if (!cpu_list.empty()) {
+            std::vector<char> on_cpu((size_t)NEXP, 0);
+            for (int e : cpu_list) on_cpu[(size_t)e] = 1;
+            missing.erase(std::remove_if(missing.begin(), missing.end(), [&](int e) { return on_cpu[(size_t)e] != 0; }), missing.end());
         }
     }
     auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
@@ -4798,7 +4847,16 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     cjobs.clear();
     cpair.clear();
     if (!cpu_list.empty()) {
-        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        if (T <= 8) for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        else {
+            std::vector<char> done((size_t)T, 0);
+            for (int e : cpu_list) for (int p : by_e[(size_t)e]) {
+                const size_t t = (size_t)(p / TOPK);
+                if (done[t]) continue;
+                done[t] = 1;
+                for (size_t i = t * LAT; i < (t + 1) * LAT; ++i) h_zf[i] = bf2f_host(h_lat[i]);
+            }
+        }
         for (int e : cpu_list) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
