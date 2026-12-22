@@ -2206,9 +2206,14 @@ void Engine::setup_experts() {
                     if (cur < 10.0 && rep < 3) std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
                 link_gbs = gbs;
-                std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s%s\n", gbs, gbs >= 20.0 ? " -> CPU expert pool off (copy the slab instead)" : "");
-                if (gbs >= 20.0) thr = 0;
+                // A fast link alone does not decide it: with CPU experts the R9700 went from 51.4 to 35.6 tok/s, an RX 7800 XT + 7700X from 39.6 to 54.6.
+                // As on CUDA, the CPU path is timed against the copy path once the pinned RAM tier exists (NCX_CPU_CALIB=0: off on a fast link).
+                const bool fast_link = gbs >= 20.0;
+                if (fast_link && !(std::getenv("NCX_CPU_CALIB") && std::atoi(std::getenv("NCX_CPU_CALIB")) == 0)) cpu_calib = true;
+                else if (fast_link) thr = 0;
                 else cpu_admit = 2;
+                std::fprintf(stderr, "[ncx] pinned H2D probe: %.1f GB/s%s\n", gbs,
+                             cpu_calib ? " -> CPU experts to be timed against the copy path" : fast_link ? " -> CPU expert pool off (copy the slab instead)" : "");
             }
             if (dp) cudaFree(dp);
             if (hp) cudaFreeHost(hp);
@@ -2519,6 +2524,9 @@ void Engine::setup_experts() {
                 cpu_max_pageable = 4;
                 promo_budget = 2;
             }
+#if defined(STRATA_USE_HIP)
+            if (cpu_max_pinned == 0) cpu_max_pageable = 0;  // the copy wins: no CPU experts at all, as before on a fast AMD link (the pool is freed below)
+#endif
         } else if (slow_link) {
             cpu_max_pinned = 8;
             cpu_max_pageable = 8;
