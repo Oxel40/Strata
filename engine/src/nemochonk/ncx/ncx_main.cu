@@ -3206,6 +3206,9 @@ void Engine::setup_experts() {
                 cpu_max_pageable = 4;
                 promo_budget = 2;
             }
+#if defined(STRATA_USE_HIP)
+            if (cpu_max_pinned == 0) cpu_max_pageable = 0;  // the copy wins: no CPU experts at all, as before on a fast AMD link (the pool is freed below)
+#endif
         } else if (slow_link) {
             const double vram_cov = (double)tier.nhot / (double)std::max<size_t>(1, total_experts);
             const int low_vram_cap = (vram_cov < 0.30) ? std::min(24, std::max(8, cpool->threads() * 2)) : 8;
