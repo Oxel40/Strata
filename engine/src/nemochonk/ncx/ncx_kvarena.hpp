@@ -22,6 +22,7 @@ public:
     size_t reserved_bytes() const { return 0; }
     size_t bytes_for(size_t) const { return 0; }
     size_t bytes_needed(size_t) const { return 0; }
+    void log_ranges() const {}
 };
 
 class PoolArena {
@@ -158,6 +159,10 @@ public:
         return total;
     }
     size_t tokens_max() const { return max_tokens_; }
+    void log_ranges() const {
+        for (const auto& r : regions_) std::fprintf(stderr, "[kv] range %llx-%llx mapped, reserved to %llx, %zu B/token\n", (unsigned long long)r.va, (unsigned long long)(r.va + r.mapped),
+                                                    (unsigned long long)(r.va + r.reserved), r.bytes_per_token);
+    }
 
 private:
     size_t round_up(size_t n) const { return (n + gran_ - 1) / gran_ * gran_; }

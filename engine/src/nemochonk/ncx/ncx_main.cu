@@ -76,7 +76,8 @@ using bf16 = __nv_bfloat16;
                              "Rebuild with -DCMAKE_CUDA_ARCHITECTURES=%d%d (e.g. CUDA 11.8/12.x for sm_60/sm_61).\n", \
                              dev_, maj_, min_, maj_, min_);                                                \
             }                                                                                              \
-            std::exit(2);                                                                                  \
+            std::fflush(nullptr);                                                                          \
+            std::_Exit(2);  /* exit() would wait for a GPU queue that never finishes */                    \
         }                                                                                                  \
     } while (0)
 
@@ -3421,6 +3422,7 @@ bool Engine::ensure_kv_for(int tokens) {
 #if defined(STRATA_USE_HIP)
     tokens = std::min(max_ctx, tokens + 4096);  // some attention / indexer kernels read whole tiles past the last valid position (masked): those rows must be mapped
 #endif
+    const size_t cur_kv = kv_arena.mapped_bytes();
     const size_t need_kv = kv_arena.bytes_needed((size_t)tokens);
     if (need_kv > 0) {
         static const size_t margin = (std::getenv("NCX_KV_MARGIN_MIB") ? (size_t)std::max(0, std::atoi(std::getenv("NCX_KV_MARGIN_MIB"))) : (size_t)acfg.kv_margin_mib) << 20;
@@ -3448,6 +3450,11 @@ bool Engine::ensure_kv_for(int tokens) {
     kv_ok_done:;
     }
     const size_t m = kv_arena.mapped_bytes();
+    static const bool vmm_log = std::getenv("NCX_VMM_LOG") != nullptr;
+    if (vmm_log && m != cur_kv) {
+        std::fprintf(stderr, "[kv] tokens %d pp_on %d, mapped %zu -> %zu; pool %p + %zu mapped, %d of %d hot\n", tokens, (int)pp_on, cur_kv, m, (void*)pool_arena.base(), pool_arena.mapped_bytes(), tier.nhot_active, tier.nhot);
+        kv_arena.log_ranges();
+    }
     if (m >= kv_logged + (128ull << 20) || (kv_logged == 0 && m > 0)) {
         kv_logged = m;
         size_t fb = 0, tb = 0;
