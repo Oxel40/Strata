@@ -1061,7 +1061,7 @@ so the scale can be recomputed from the BF16 weights.
     conversion error shared by both engines would show there. Still open: Golden-36 (not published), vLLM itself,
     MTP parity, and Ultra at full vocabulary (`ncx golden` keeps only 64 tokens per position).
 26. **The ncx engine is the default for Nano** (2026-12-23, the user's decision after using it in pi). Upstream's `.strata` engine
-    with RDNA3 work on branch `nano/ncx-fast` (`49a14c527`, 12 commits, not pushed), served by `serve.server` from
+    with RDNA3 work on branch `nano/ncx-fast` (`49a14c527`, 12 commits, pushed to `origin` on 2026-12-23), served by `serve.server` from
     `strata.service`; how to run it is in CLAUDE.md. This fork's engine stays as the alternative and the numerics reference.
     RX 7800 XT / 7700X / 64 GB, factory paused; scripts and raw results in `nano-builds/ncxfast-bench`.
     - **Speed**, both on MXQ8 weights at `--ctx 1048576`, prefill / decode tok/s, ncx against this fork: 10 prompts T 0
@@ -1074,6 +1074,10 @@ so the scale can be recomputed from the BF16 weights.
       by this fork's engine, which favours it slightly.
     - **The pack matters:** with Ultra ncx has KL 0.0102 / 0.0222 / 0.0059 on the same sets. Ultra's `shared_experts.w2`
       differs from the official weights by 1.0-7.6 % in all 28 layers (plain re-quantization: 0.6 %).
-    - **Not checked:** the per-tap gates of CLAUDE.md on ncx (the numbers above are aggregates), the factory on ncx, a full
-      `tools/check` on the branch's last engine commit, 493K tokens with the MXQ8 pack (Ultra: 1,490 against 1,326 tok/s
+    - **Not checked:** the per-tap gates of CLAUDE.md on ncx (the numbers above are aggregates), the factory on ncx, 493K tokens with the MXQ8 pack (Ultra: 1,490 against 1,326 tok/s
       prefill). Two prompts in one speed run stalled for about 0.6 s; four more runs did not show it.
+    - **`tools/check` on `49a14c527`** (2026-12-23, `nano-builds/check-ncxfast`, gfx1101): no failure that the same check on the
+      upstream base `dcdffb052` (`check-wt-base`) does not have. hip-compile, the host steps and app-gate pass; cmake-cpu, docs,
+      snapshot, py-tests and py-tools fail only in tests that fail on the base too; py-serve passes its tests and then hangs
+      until the 30-minute limit, as on the base. Not run: CUDA, Metal, py-optional (no torch in the venv). On a fresh HIP build of
+      the commit `nc_unit_test`, `ncx_cpu_expert_test` (MXQ8 pack) and `strata-nemochonk vmmtest` pass.
