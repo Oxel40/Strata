@@ -93,6 +93,7 @@ struct ArchConfig {
     int pp_x16 = 1;                // sp-pp-trunk: 1 = two int8 planes (X16), 0 = one int8 plane (X8, +6-8% PP, golden-clean on sm_80/86/89/120); NCX_PP_X16 overrides
     bool grouped_f16 = false;      // sp-pp-old: FP16 wmma grouped prefill of the routed experts (ncx_oldtc_experts.cuh), Turing / Volta (no TF32 there); NCX_GROUPED_F16=0|1
     bool gdp_wy = true;            // chunked WY prefill of the gated delta product (hipBLAS strided sgemm + small kernels) for chunks >= 32 tokens; off = the per-token recurrence kernel (NCX_NO_WY=1 / NCX_WY=0|1)
+    bool gdp_wy_first = false;     // AMD: with gdp_wy on, WY takes the chunks of 32 tokens and more; off = launch_gdp_prefill_fused runs first and gdp_wy has no effect
     bool wmma_gemm = false;        // AMD: native Wave32 INT8 WMMA (gfx11/gfx12) or zero-spill fdot2 (gfx103x) trunk GEMM; NCX_WMMA_GEMM overrides
     bool hip_lds_tb = false;       // AMD: LDS-staged TB=8 multi-token decode trunk GEMV (gfx12 win, gfx11 off); NCX_HIP_LDS_TB overrides
     bool direct_pin = false;       // AMD: zero-sync direct-mapped pinned RAM + hipGraph capture when 100% of experts fit in VRAM+pinned RAM; NCX_DIRECT_PIN overrides
@@ -299,6 +300,7 @@ inline ArchConfig arch_table(ArchClass c) {
         // AMD (nc-hip / ncx/hip-multiarch): strictly separated per-generation entries backed by same-generation hardware A/B.
         case ArchClass::RDNA4:
             k.gdp_wy = false;          // per-token recurrence beats hipBLAS WY on gfx12
+            k.gdp_wy_first = true;
             k.trunk_dp = true;
             k.expert_i8 = 1;           // R9700 A/B: 1-plane int8 dp4a beats 2-plane (spec2 104.4 vs 101.4, golden 96.47% vs ref)
             k.wmma_gemm = true;        // native Wave32 INT8 WMMA 128x128x64 (kLdsStride=72, kGrpM=8, s_setprio) for S8_K & S4_K
@@ -316,7 +318,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.source = "Radeon AI PRO R9700 gfx1201 (theompc, Win): INT8 WMMA GEMM+bucketed grouped, i8 dp4a, LDS TB=8, tmax 1024+pp4096, Fast Partial-MTP";
             break;
         case ArchClass::RDNA3:
-            k.gdp_wy = false;
+            k.gdp_wy = true;
+            k.gdp_wy_first = true;
             k.trunk_dp = true;
             k.expert_i8 = 1;           // RX 7900 XT A/B: 1-plane int8 dp4a beats 2-plane (789.5/61.6 vs 778.9/61.2, golden 97.02% vs ref)
             k.wmma_gemm = true;        // native Wave32 INT8 WMMA 128x128x64 (kLdsStride=80, kGrpM=8) for S8_K & S4_K
@@ -335,6 +338,7 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::RDNA35:
             k.gdp_wy = false;
+            k.gdp_wy_first = true;
             k.trunk_dp = true;
             k.expert_i8 = 1;           // Strix Halo A/B: 1-plane int8 dp4a wins (spec2 43.2 vs 41.4, golden 96.72% vs ref)
             k.wmma_gemm = true;        // native Wave32 INT8 WMMA trunk GEMM (Ultra 4K PP 494 -> 1079 tok/s)
@@ -353,6 +357,7 @@ inline ArchConfig arch_table(ArchClass c) {
             break;
         case ArchClass::RDNA2:
             k.gdp_wy = false;
+            k.gdp_wy_first = true;
             // gfx1030/1031/1032: no WMMA and no sudot4; uses v_dot4_i32_i8 (sdot4) + zero-spill v_dot2_f32_f16 (fdot2) GEMM & grouped prefill.
             k.trunk_dp = true;
             k.expert_i8 = 2;           // RX 6700 XT A/B: 2-plane sdot4 beats 1-plane (20.73 vs 20.25 tok/s, golden 97.28% vs ref)
