@@ -33,14 +33,21 @@ specific to this fork and this machine. Current work: Mistral 5 Nano (NemoChonk-
     was already paused by the user when we started, leave it paused, and ask before running `resume.sh`. Do not kill
     the server or the engine, and do not stop anything else you did not start.
   - The user said (2026-12-18) that for now it is fine to pause the factory and use the whole machine.
-- **Since 2026-12-20 the factory runs on Nano (A/B test against Qwen, the user's decision).** `strata.service` (systemd
-  user unit) now runs the NemoChonk engine with the serve default on 127.0.0.1:8091 (no API key, so loopback only); it
-  is disabled at boot. The Qwen unit is saved as `~/.config/systemd/user/strata.service.qwen-20261220`, and nothing
-  listens on 8080 (the homelab's Hermes has no model during the test). `~/.config/factory/env` has a marked block that
-  sets the four factory roles to `nano/qs-MXQ8.gguf` (pi provider `nano` in `~/.pi/agent/models.json`), `STRATA_URL`
-  to 8091 and `AGENT_MEMORY_MAX=8G`. Nano has no `/unload`: `pause.sh` stops the agents but Nano keeps its ~50 GB, so
-  for engine experiments stop it with `systemctl --user stop strata.service` (and start it again after). Switch back:
-  delete that block, copy the Qwen unit back, `systemctl --user daemon-reload`, enable and start `strata.service`.
+- **Since 2026-12-23 the ncx engine is the default for Nano (the user's decision, PLAN.md decision 26).** `strata.service`
+  (systemd user unit, disabled at boot) runs `serve.server` with ncx and the MXQ8 pack on 127.0.0.1:8091 (no API key, so
+  loopback only), from the worktree `nano-builds/wt-ncxfast` (branch `nano/ncx-fast`) and the binary in
+  `nano-builds/build-ncxfast`: stop the service before you rebuild that binary or switch that worktree. Its settings are
+  in `nano-builds/ncx-serve/ncx-mxq8.json`; see "Run Nano" below.
+  - It holds about 48 GB of RAM. `systemctl --user stop strata.service` frees it for engine experiments (start it again
+    after), or `POST /unload?wait=1` with `Content-Type: application/json`; the next request loads it again (about 23 s).
+    The factory's `pause.sh` sends that request.
+  - The factory runs on Nano since 2026-12-20 (A/B test against Qwen). `~/.config/factory/env` has a marked block that sets
+    the four factory roles to `nano/qs-MXQ8.gguf` (pi provider `nano` in `~/.pi/agent/models.json`; ncx answers to that name
+    through an alias), `STRATA_URL` to 8091 and `AGENT_MEMORY_MAX=8G`. Nothing listens on 8080 (the homelab's Hermes has no
+    model during the test).
+  - Switch back, in `~/.config/systemd/user/`: copy `strata.service.nano-fork-20261223` (this fork's engine, same port) or
+    `strata.service.qwen-20261220` (Qwen on 8080; also delete the block in the factory's env) over `strata.service`, then
+    `systemctl --user daemon-reload` and restart.
 - **Model files** (checkpoint 63.3 GB, quants about 38 GB, dumps) go in **one new folder on the Kingston NVMe**:
   `/run/media/erik/7092D9D692D9A0C0/strata-nano/`. That partition is the **Windows install** (NTFS, mounted with
   ntfs3; it holds `hiberfil.sys` and `pagefile.sys`). Only create and change files inside `strata-nano/`. Never
@@ -144,7 +151,31 @@ HIP_VISIBLE_DEVICES=0 $B/build-nc/strata-nemochonk --model $N/quant/qs-MXQ8.gguf
 python3 terminal/tools/nc_full_kl.py compare llama.kld eng.tsv              # full-vocabulary KL, top-1/5, flips, PPL
 ```
 
-## Run Nano on this machine (decided 2026-12-19, PLAN.md decisions 15, 16, 18, 19, 20)
+## Run Nano on this machine: ncx, the default (decided 2026-12-23, PLAN.md decision 26)
+
+```sh
+N=/run/media/erik/7092D9D692D9A0C0/strata-nano; B=/home/erik/Documents/gits/Strata/nano-builds
+systemctl --user start strata.service                # the default server, 127.0.0.1:8091
+(cd $B/wt-ncxfast/terminal && HIP_VISIBLE_DEVICES=0 $B/venv/bin/python -m serve.server --engine strata \
+  --config $B/ncx-serve/ncx-mxq8.json --host 127.0.0.1 --port 8091)          # the same by hand
+# rebuild the pack: Ultra gives the layout, priors and golden vectors, the official checkpoint every weight that is replaced
+python3 $B/wt-ncxfast/engine/src/nemochonk/ncx/tools/mk_mxfp4_pack.py $N/packs/NemoChonk-Nano-95B-A7B-Ultra.strata \
+  $N/official $N/packs/NEW.strata                    # 53.3 GB, a few minutes, verifies what it wrote
+```
+
+- ncx has no HTTP server: `serve.server` starts it and talks to it over a line protocol. Engine log: `ncx-serve/engine.log`.
+- **Keep `user_args` in the config** (`--dmtp5 FILE --ram-gib -1 --vram-gib 0`: drafting on, the engine's own memory limits).
+  Without it the server drops the drafter on this card and sizes the pinned RAM for Ultra (42.17 GiB; MXQ8's experts are
+  44.62 GiB).
+- The weights are `packs/NemoChonk-Nano-95B-A7B-MXQ8.strata`: the official MXFP4 experts, 8-bit non-expert weights rebuilt from
+  the official checkpoint. Do not use Ultra for comparisons: its non-expert weights differ from the official ones.
+- The packs have no tokenizer. `ncx-serve/tokenizer` was made from `official/tekken.json` with `convert_tekken` in
+  `terminal/tools/nemochonk_tokenizer.py`.
+- `NCX_PP_CPU=0` makes scoring runs (`strata-nemochonk golden`) deterministic.
+
+## Run Nano with this fork's engine (the default until 2026-12-23, PLAN.md decisions 15, 16, 18, 19, 20)
+
+Still used as the reference for the tap checks and `--score`. "Default" and "serve default" in this section mean this engine.
 
 ```sh
 N=/run/media/erik/7092D9D692D9A0C0/strata-nano; B=/home/erik/Documents/gits/Strata/nano-builds

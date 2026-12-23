@@ -1060,3 +1060,20 @@ so the scale can be recomputed from the BF16 weights.
     against fp32). The official-weights row goes through the engine's safetensors loader, not the GGUF, so a GGUF
     conversion error shared by both engines would show there. Still open: Golden-36 (not published), vLLM itself,
     MTP parity, and Ultra at full vocabulary (`ncx golden` keeps only 64 tokens per position).
+26. **The ncx engine is the default for Nano** (2026-12-23, the user's decision after using it in pi). Upstream's `.strata` engine
+    with RDNA3 work on branch `nano/ncx-fast` (`49a14c527`, 12 commits, not pushed), served by `serve.server` from
+    `strata.service`; how to run it is in CLAUDE.md. This fork's engine stays as the alternative and the numerics reference.
+    RX 7800 XT / 7700X / 64 GB, factory paused; scripts and raw results in `nano-builds/ncxfast-bench`.
+    - **Speed**, both on MXQ8 weights at `--ctx 1048576`, prefill / decode tok/s, ncx against this fork: 10 prompts T 0
+      1,938 / 94.8 and 1,888 / 97.0 against 1,755 / 83.9 and 1,749 / 82.1; T 1 1,931 / 84.7 against 1,756 / 71.8; 124K
+      tokens 1,881 / 96.5 against 1,651 / 86.6; 8 follow-up turns 17.2 against 19.7 s. ncx is 3-4 % slower on a
+      1,300-token prompt, and decodes slower over the first few tokens (71-73 against 82 tok/s for 8 tokens).
+    - **Quality**, KL / top-1, ncx against this fork: 2,785 positions against the fp32 reference 0.0035 / 98.1 % against
+      0.0030 / 98.6 % (`a.lines.txt`, sha256 `74e85123…`); 8,188 positions against the official weights 0.0023 / 97.4-97.7 %
+      against 0.0018 / 97.7 %; 16,382 positions 0.0015 / 99.49 % against 0.0012 / 99.53 %. The last two references were made
+      by this fork's engine, which favours it slightly.
+    - **The pack matters:** with Ultra ncx has KL 0.0102 / 0.0222 / 0.0059 on the same sets. Ultra's `shared_experts.w2`
+      differs from the official weights by 1.0-7.6 % in all 28 layers (plain re-quantization: 0.6 %).
+    - **Not checked:** the per-tap gates of CLAUDE.md on ncx (the numbers above are aggregates), the factory on ncx, a full
+      `tools/check` on the branch's last engine commit, 493K tokens with the MXQ8 pack (Ultra: 1,490 against 1,326 tok/s
+      prefill). Two prompts in one speed run stalled for about 0.6 s; four more runs did not show it.
