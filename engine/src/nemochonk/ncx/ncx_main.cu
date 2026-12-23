@@ -775,6 +775,17 @@ struct Engine {
     bool pin_registered_tier(const std::vector<int>& ram_order, double keep_free_gib);
     void prefill_prompt(const int* ids, int n_tokens, int tmax, bool want_last_logits);
     int* h_cpidx_pin = nullptr;     // pinned CPU-expert pair indices (a pageable cudaMemcpyAsync is synchronous on HIP)
+    // pinned tables and pair lists of the expert groups of one layer of a prompt chunk (HIP); reused once the host has the next layer's router ids
+    static constexpr int PP_RING = 16;
+    ncx::ExpDesc* h_pp_tabs = nullptr;
+    int* h_pp_pairs = nullptr;
+    size_t pp_pairs_cap = 0, pp_pairs_n = 0;
+    int pp_ring_i = 0;
+    static size_t experts_rows(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e) {
+        size_t n = 0;
+        for (int e : experts) n += by_e[(size_t)e].size();
+        return n;
+    }
     int32_t* h_ids = nullptr;       // pinned [Tmax*10]
     size_t planned_bytes = 0, used_scratch = 0;
     double plan_total_gib = 0;
@@ -2113,6 +2124,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
     CK(cudaMallocHost(&h_cpidx_pin, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
     CK(cudaMallocHost(&h_ids, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
+#if defined(STRATA_USE_HIP)
+    if (!(std::getenv("NCX_PP_RING") && std::atoi(std::getenv("NCX_PP_RING")) == 0)) {
+        pp_pairs_cap = (size_t)std::max(Tmax, pp_max) * TOPK;
+        CK(cudaMallocHost(&h_pp_pairs, pp_pairs_cap * 4));
+        CK(cudaMallocHost(&h_pp_tabs, (size_t)PP_RING * NEXP * sizeof(ncx::ExpDesc)));
+    }
+#endif
     CK(cudaMallocHost(&h_tab_ring, (size_t)16 * NEXP * sizeof(ncx::ExpDesc)));
     CK(cudaMallocHost(&h_pairs_ring, (size_t)16 * 128 * sizeof(int)));
     used_scratch = 0;
@@ -4597,6 +4615,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     const bool ring = (T <= 8) && h_tab_ring != nullptr && (!peer || T == 1 || tier.nhot_active >= 16);
     std::vector<ncx::ExpDesc> tab_v;
     std::vector<int> pairs_v;
+    bool pp_ring = false;
     ncx::ExpDesc* tab = nullptr;
     int* pairs = nullptr;
     int npairs = 0;
@@ -4604,20 +4623,26 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
         ring_i = (ring_i + 1) & 15;
         tab = h_tab_ring + (size_t)ring_i * NEXP;
         pairs = h_pairs_ring + (size_t)ring_i * 128;
+    } else if (h_pp_pairs && T > 8 && pp_ring_i < PP_RING && pp_pairs_n + experts_rows(experts, by_e) <= pp_pairs_cap) {
+        // the same for a prompt chunk on HIP, where a pageable cudaMemcpyAsync waits for the stream: one table per group, the pair lists of a layer one after the other
+        tab = h_pp_tabs + (size_t)pp_ring_i++ * NEXP;
+        pairs = h_pp_pairs + pp_pairs_n;
+        pp_ring = true;
     } else {
         tab_v.assign((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         pairs_v.reserve((size_t)T * TOPK);
         tab = tab_v.data();
     }
-    if (ring) for (int e = 0; e < NEXP; ++e) tab[e] = ncx::ExpDesc{nullptr, 0, 0, 0, 0};
+    if (ring || pp_ring) for (int e = 0; e < NEXP; ++e) tab[e] = ncx::ExpDesc{nullptr, 0, 0, 0, 0};
     for (int e : experts) {
         const int g = base_g + e;
         ncx::ExpDesc d = h_tab_meta[(size_t)g];
         d.base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)g]];
         tab[(size_t)e] = d;
-        for (int p : by_e[(size_t)e]) { if (ring) pairs[npairs++] = p; else pairs_v.push_back(p); }
+        for (int p : by_e[(size_t)e]) { if (ring || pp_ring) pairs[npairs++] = p; else pairs_v.push_back(p); }
     }
-    if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
+    if (pp_ring) pp_pairs_n += (size_t)npairs;
+    else if (!ring) { pairs = pairs_v.data(); npairs = (int)pairs_v.size(); }
     CK(cudaMemcpyAsync(d_tab, tab, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(d_pairs, pairs, (size_t)npairs * 4, cudaMemcpyHostToDevice, st));
 #if defined(STRATA_USE_HIP)
@@ -4709,6 +4734,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (by_e.empty()) by_e.resize(NEXP);
     for (int e : pp.touched) by_e[(size_t)e].clear();
     pp.touched.clear();
+    pp_ring_i = 0;  // the ids arrived behind every copy of the previous layer
+    pp_pairs_n = 0;
     for (int p = 0; p < P; ++p) {
         const int e = h_ids[p];
         if (peer && peer_own1[(size_t)(base_g + e)]) continue;
@@ -4763,10 +4790,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (use_cpu_pp && !missing.empty()) {
         // The slab copies are the bottleneck of a short chunk, and most cold experts serve a few rows of it. Fewest rows first, experts go to the CPU as long as
         // it would be done before the remaining copies are.
-        static const double row_cost = std::getenv("NCX_PP_CPU_ROW") ? std::atof(std::getenv("NCX_PP_CPU_ROW")) : 0.2;  // a further row of the same expert, relative to the first (0.1-1.0 measured, 64-4096 tokens)
+        static const double row_cost = std::getenv("NCX_PP_CPU_ROW") ? std::atof(std::getenv("NCX_PP_CPU_ROW")) : 0.4;  // a further row of the same expert, relative to the first
         std::vector<int> ord(missing);
         std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return by_e[(size_t)a].size() < by_e[(size_t)b].size(); });
-        double t_link = 0, t_cpu = 0;
+        static const double slack_us = std::getenv("NCX_PP_CPU_SLACK") ? std::atof(std::getenv("NCX_PP_CPU_SLACK")) : 7.0;  // us per token of the chunk: the mixer keeps the GPU busy meanwhile
+        double t_link = slack_us * 1e-6 * T, t_cpu = 0;
         for (int e : missing) t_link += pack.experts[(size_t)(base_g + e)].bytes * link_s_per_byte;
         size_t jobs = 0;
         for (int e : ord) {

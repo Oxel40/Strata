@@ -59,9 +59,44 @@ static bool ncx_imgs_match_live(const std::vector<NcxImgSig>& c_imgs, const std:
     return true;
 }
 
+// Checkpoint blobs live in pinned buffers that are reused, at most KEEP of them (then ordinary memory, freed as usual). With plain vectors every checkpoint was
+// allocated, zeroed and pinned by the runtime for the copy, and freeing the last conversation's cost 6 ms before the first token of the next one (RX 7800 XT).
+struct NcxBlobPool {
+    static constexpr int KEEP = 12;
+    struct Block { void* p; size_t n; bool used; };
+    std::vector<Block> blocks;
+    static NcxBlobPool& get() { static NcxBlobPool* b = new NcxBlobPool; return *b; }  // never destroyed: vectors may outlive static destructors, and the process end frees it
+    void* take(size_t n) {
+        for (auto& b : blocks) if (!b.used && b.n == n) { b.used = true; return b.p; }
+        if (n >= ((size_t)1 << 20) && (int)blocks.size() < KEEP) {
+            void* p = nullptr;
+            if (cudaMallocHost(&p, n) == cudaSuccess) { blocks.push_back({p, n, true}); return p; }
+            (void)cudaGetLastError();
+        }
+        return ::operator new(n);
+    }
+    void give(void* p) {
+        for (auto& b : blocks) if (b.p == p) { b.used = false; return; }
+        ::operator delete(p);
+    }
+};
+template <class T>
+struct NcxBlobAlloc {
+    using value_type = T;
+    NcxBlobAlloc() = default;
+    template <class U> NcxBlobAlloc(const NcxBlobAlloc<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(NcxBlobPool::get().take(n * sizeof(T))); }
+    void deallocate(T* p, size_t) { NcxBlobPool::get().give(p); }
+    template <class U> void construct(U* p) { ::new ((void*)p) U; }  // resize() leaves the bytes as they are: every caller overwrites them
+    template <class U, class... A> void construct(U* p, A&&... a) { ::new ((void*)p) U(std::forward<A>(a)...); }
+    bool operator==(const NcxBlobAlloc&) const { return true; }
+    bool operator!=(const NcxBlobAlloc&) const { return false; }
+};
+using NcxBlob = std::vector<uint8_t, NcxBlobAlloc<uint8_t>>;
+
 struct NcxCkpt {
     std::vector<int> toks;      // tokens covered by the state (size == pos)
-    std::vector<uint8_t> blob;  // per GDP layer: q_conv, k_conv, v_conv, ssm
+    NcxBlob blob;               // per GDP layer: q_conv, k_conv, v_conv, ssm
     std::vector<NcxImgSig> imgs;  // complete images whose [IMG] placeholders lie inside toks
     uint64_t used = 0;
     // MTP drafter state (sp-draft): its K/V cells are positional like the trunk KV (cell j = token j+1 paired with the hidden of j), so a
@@ -922,7 +957,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             NcxCkpt c;
             c.toks.assign(live.begin(), live.begin() + pos_len);
             c.imgs = std::move(c_imgs);
-            c.blob = std::move(blob);
+            c.blob.resize(blob.size());
+            std::memcpy(c.blob.data(), blob.data(), blob.size());
             c.mtp_ok = ck_mtp_ok;
             c.hprev = std::move(ck_hprev);
             c.used = ++clock;
