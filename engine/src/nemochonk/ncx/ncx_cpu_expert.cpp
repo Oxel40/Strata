@@ -258,11 +258,52 @@ struct NcxCpuExpertPool::Impl {
     int m1 = 1, m2 = 1;          // FWHT blocks per W1 item, 16-row groups per W2 item
     int i1 = P1_ITEMS, i2 = P2_ITEMS;  // items per unit in each phase
 
+    // GPU-exact mode; a_buf then holds the quantised blocks of a job (32 ExactBlk, 8 KiB of its 16)
+    bool exact = false;
+    std::vector<int8_t> exact_tab;
+    static bool exact_code(int c) { return c == DC_E8P || c == DC_S3 || c == DC_MX; }
+    bool use_exact(const NcxCpuExpertJob& j) const { return exact && exact_code(j.c1) && exact_code(j.c2); }
+#if defined(NCX_CPUX_HAVE_X86)
+    void w1_exact(int u, int b, int nb) {
+        const ExactFtz ftz;
+        const int M = ulen[(size_t)u];
+        const int* mj = mem.data() + ustart[(size_t)u];
+        const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        ExactBlk z[UMAX][W1_COLS / 128];
+        const ExactBlk* xs[UMAX];
+        alignas(64) float h[UMAX][P1_BLK];
+        float* outs[UMAX];
+        for (int m = 0; m < M; ++m) {
+            for (int c = 0; c < W1_COLS / 128; ++c) exact_prep128(jobs[mj[m]].z + c * 128, (j0.flags & 1) ? 2 : 0, j0.c1, nullptr, &z[m][c]);
+            xs[m] = z[m];
+            outs[m] = h[m];
+        }
+        for (int bb = b; bb < b + nb; ++bb) {
+            exact_rows_dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs, M, outs);
+            for (int m = 0; m < M; ++m)
+                exact_prep128(h[m], 1 | (j0.flags & 2), j0.c2, exact_tab.data(), reinterpret_cast<ExactBlk*>(a_buf.data() + (size_t)mj[m] * W1_ROWS) + bb);
+        }
+    }
+    void w2_exact(int u, int r0, int nr) {
+        const ExactFtz ftz;
+        const int M = ulen[(size_t)u];
+        const int* mj = mem.data() + ustart[(size_t)u];
+        const NcxCpuExpertJob& j0 = jobs[mj[0]];
+        const ExactBlk* xs[UMAX];
+        float* outs[UMAX];
+        for (int m = 0; m < M; ++m) { xs[m] = reinterpret_cast<const ExactBlk*>(a_buf.data() + (size_t)mj[m] * W1_ROWS); outs[m] = jobs[mj[m]].y + r0; }
+        exact_rows_dot(T, j0.c2, j0.w2_ptr ? j0.w2_ptr : (j0.slab + j0.w2off), W2_ROWS, W2_COLS, r0, nr, xs, M, outs);
+    }
+#endif
+
     // W1 rows [b*128, (b+nb)*128) of unit u -> act -> FWHT -> a (and its int8 copy)
     void w1_blocks(int u, int b, int nb) {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
+#if defined(NCX_CPUX_HAVE_X86)
+        if (use_exact(j0)) return w1_exact(u, b, nb);
+#endif
         // W1 inputs; a null x1 (whole-unit layout) means: H z is computed here, in the worker
         alignas(64) float zl[UMAX][W1_COLS];
         const float* xs[UMAX];
@@ -299,6 +340,9 @@ struct NcxCpuExpertPool::Impl {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
         const NcxCpuExpertJob& j0 = jobs[mj[0]];
+#if defined(NCX_CPUX_HAVE_X86)
+        if (use_exact(j0)) return w2_exact(u, r0, nr);
+#endif
         const uint8_t* w2_base = j0.w2_ptr ? j0.w2_ptr : (j0.slab + j0.w2off);
         if (M == 1) {
             const int j = mj[0];
@@ -443,6 +487,47 @@ bool NcxCpuExpertPool::set_int8(bool on) {
     return I.use_q;
 }
 bool NcxCpuExpertPool::int8() const { return p_->use_q; }
+bool NcxCpuExpertPool::gpu_exact() const { return p_->exact; }
+bool NcxCpuExpertPool::set_gpu_exact(const std::function<void(uint32_t, int, float*)>& gpu_act) {
+    Impl& I = *p_;
+    I.exact = false;
+#if defined(NCX_CPUX_HAVE_X86)
+    if (!gpu_act || !cpu_has("avx512vnni")) return false;
+    constexpr int N = 1 << 20;
+    std::vector<float> g((size_t)N);
+    const ExactFtz ftz;
+    // ours for 16 inputs; the result is the distance to the GPU's in float steps
+    auto diff16 = [&](uint32_t x0, int i, int32_t (&d)[16]) {
+        uint32_t xb[16], rb[16], gb[16];
+        for (int k = 0; k < 16; ++k) xb[k] = x0 + (uint32_t)(i + k);
+        exact_act16(reinterpret_cast<const float*>(xb), nullptr, reinterpret_cast<float*>(rb));
+        std::memcpy(gb, g.data() + i, sizeof gb);
+        for (int k = 0; k < 16; ++k) d[k] = (int32_t)(gb[k] - rb[k]);
+    };
+    int32_t d[16];
+    for (uint32_t x0 : {0x3E800000u, 0x3F800000u, 0x40800000u, 0x41100000u, 0xC1200000u, 0xC2700000u}) {  // below 10 (also -10, -60) no correction is allowed
+        gpu_act(x0, N, g.data());
+        for (int i = 0; i < N; i += 16) {
+            diff16(x0, i, d);
+            for (int32_t v : d) if (v) return false;
+        }
+    }
+    I.exact_tab.resize(EXACT_N);
+    for (uint32_t o = 0; o < EXACT_N; o += N) {
+        gpu_act(EXACT_X0 + o, N, g.data());
+        for (int i = 0; i < N; i += 16) {
+            diff16(EXACT_X0 + o, i, d);
+            for (int k = 0; k < 16; ++k) {
+                if (d[k] < -128 || d[k] > 127) return false;
+                I.exact_tab[(size_t)o + (size_t)(i + k)] = (int8_t)d[k];
+            }
+        }
+    }
+    I.exact = g.back() == 256.0f;  // saturated at the end of the table
+#endif
+    (void)gpu_act;
+    return I.exact;
+}
 void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
 
 void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
@@ -505,7 +590,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     const bool lazy_zh = I.whole && !I.use_q;
     for (int j = 0; j < n; ++j) {
         const NcxCpuExpertJob& jb = jobs[j];
-        if (!(jb.flags & 1)) { I.x1[(size_t)j] = jb.z; continue; }
+        if (!(jb.flags & 1) || I.use_exact(jb)) { I.x1[(size_t)j] = jb.z; continue; }
         if (jb.zh) { I.x1[(size_t)j] = jb.zh; continue; }
         if (lazy_zh) { I.x1[(size_t)j] = nullptr; continue; }
         // jobs sharing the same z (same token, adjacent in the list) share one transform

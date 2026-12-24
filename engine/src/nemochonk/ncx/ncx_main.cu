@@ -2789,6 +2789,17 @@ void Engine::setup_experts() {
         if (thr > 0) {
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
+            // GPU-exact CPU experts where the GPU runs the int8 expert kernels: the text no longer depends on which experts are in VRAM. NCX_CPU_EXACT=0 = float experts
+            if (acfg.expert_i8 == 1 && !pack.is_gguf && !(std::getenv("NCX_CPU_EXACT") && std::atoi(std::getenv("NCX_CPU_EXACT")) == 0)) {
+                float* d_act = nullptr;
+                if (cudaMalloc((void**)&d_act, (size_t)4 << 20) == cudaSuccess) {
+                    cpool->set_gpu_exact([&](uint32_t x0, int n, float* out) {
+                        ncx::launch_act_table(x0, n, CLAMP, d_act, 0);
+                        CK(cudaMemcpy(out, d_act, (size_t)n * 4, cudaMemcpyDeviceToHost));
+                    });
+                    cudaFree(d_act);
+                } else (void)cudaGetLastError();
+            }
             h_lat.assign(cpu_t * LAT, 0);
             h_zf.assign(cpu_t * LAT, 0.f);
             h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
@@ -2807,7 +2818,7 @@ void Engine::setup_experts() {
                     cpu_mapped = false;
                 }
             }
-            std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
+            std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->gpu_exact() ? "avx512, GPU-exact" : cpool->isa(), cpu_admit);
         }
     }
     // Priority order for host RAM tiers: place non-resident experts first (hottest misses that actually stream over PCIe),
