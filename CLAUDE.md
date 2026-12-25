@@ -35,9 +35,9 @@ specific to this fork and this machine. Current work: Mistral 5 Nano (NemoChonk-
   - The user said (2026-12-18) that for now it is fine to pause the factory and use the whole machine.
 - **Since 2026-12-23 the ncx engine is the default for Nano (the user's decision, PLAN.md decision 26).** `strata.service`
   (systemd user unit, disabled at boot) runs `serve.server` with ncx and the MXQ8 pack on 127.0.0.1:8091 (no API key, so
-  loopback only), from the worktree `nano-builds/wt-ncxfast` (branch `nano/ncx-fast`) and the binary in
-  `nano-builds/build-ncxfast`: stop the service before you rebuild that binary or switch that worktree. Its settings are
-  in `nano-builds/ncx-serve/ncx-mxq8.json`; see "Run Nano" below.
+  loopback only), from the worktree `nano-builds/wt-ncxfast-1224` (branch `nano/ncx-fast`) and the binary in
+  `nano-builds/build-ncxfast-1224`: stop the service before you rebuild that binary or switch that worktree. Its settings are
+  in `nano-builds/ncx-serve/ncx-mxq8-1224.json`; see "Run Nano" below.
   - It holds about 48 GB of RAM. `systemctl --user stop strata.service` frees it for engine experiments (start it again
     after), or `POST /unload?wait=1` with `Content-Type: application/json`; the next request loads it again (about 23 s).
     The factory's `pause.sh` sends that request.
@@ -45,7 +45,8 @@ specific to this fork and this machine. Current work: Mistral 5 Nano (NemoChonk-
     the four factory roles to `nano/qs-MXQ8.gguf` (pi provider `nano` in `~/.pi/agent/models.json`; ncx answers to that name
     through an alias), `STRATA_URL` to 8091 and `AGENT_MEMORY_MAX=8G`. Nothing listens on 8080 (the homelab's Hermes has no
     model during the test).
-  - Switch back, in `~/.config/systemd/user/`: copy `strata.service.nano-fork-20261223` (this fork's engine, same port) or
+  - Switch back, in `~/.config/systemd/user/`: copy `strata.service.ncx-pre1224-20261225` (ncx before the rebase of 2026-12-25, branch
+    `nano/ncx-fast-pre1224`), `strata.service.nano-fork-20261223` (this fork's engine, same port) or
     `strata.service.qwen-20261220` (Qwen on 8080; also delete the block in the factory's env) over `strata.service`, then
     `systemctl --user daemon-reload` and restart.
 - **Model files** (checkpoint 63.3 GB, quants about 38 GB, dumps) go in **one new folder on the Kingston NVMe**:
@@ -156,13 +157,15 @@ python3 terminal/tools/nc_full_kl.py compare llama.kld eng.tsv              # fu
 ```sh
 N=/run/media/erik/7092D9D692D9A0C0/strata-nano; B=/home/erik/Documents/gits/Strata/nano-builds
 systemctl --user start strata.service                # the default server, 127.0.0.1:8091
-(cd $B/wt-ncxfast/terminal && HIP_VISIBLE_DEVICES=0 $B/venv/bin/python -m serve.server --engine strata \
-  --config $B/ncx-serve/ncx-mxq8.json --host 127.0.0.1 --port 8091)          # the same by hand
+(cd $B/wt-ncxfast-1224/terminal && HIP_VISIBLE_DEVICES=0 $B/venv/bin/python -m serve.server --engine strata \
+  --config $B/ncx-serve/ncx-mxq8-1224.json --host 127.0.0.1 --port 8091)          # the same by hand
 # rebuild the pack: Ultra gives the layout, priors and golden vectors, the official checkpoint every weight that is replaced
-python3 $B/wt-ncxfast/engine/src/nemochonk/ncx/tools/mk_mxfp4_pack.py $N/packs/NemoChonk-Nano-95B-A7B-Ultra.strata \
+python3 $B/wt-ncxfast-1224/engine/src/nemochonk/ncx/tools/mk_mxfp4_pack.py $N/packs/NemoChonk-Nano-95B-A7B-Ultra.strata \
   $N/official $N/packs/NEW.strata                    # 53.3 GB, a few minutes, verifies what it wrote
 ```
 
+- Build it with `-DNC_HIP_ARCH=gfx1101` from `engine/src/nemochonk/hip` (71 s). That project ignores `CMAKE_HIP_ARCHITECTURES` and
+  then builds ten architectures (over 10 minutes).
 - ncx has no HTTP server: `serve.server` starts it and talks to it over a line protocol. Engine log: `ncx-serve/engine.log`.
 - **Keep `user_args` in the config** (`--dmtp5 FILE --ram-gib -1 --vram-gib 0`: drafting on, the engine's own memory limits).
   Without it the server drops the drafter on this card and sizes the pinned RAM for Ultra (42.17 GiB; MXQ8's experts are

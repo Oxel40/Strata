@@ -1081,3 +1081,20 @@ so the scale can be recomputed from the BF16 weights.
       snapshot, py-tests and py-tools fail only in tests that fail on the base too; py-serve passes its tests and then hangs
       until the 30-minute limit, as on the base. Not run: CUDA, Metal, py-optional (no torch in the venv). On a fresh HIP build of
       the commit `nc_unit_test`, `ncx_cpu_expert_test` (MXQ8 pack) and `strata-nemochonk vmmtest` pass.
+27. **The ncx work is rebased on upstream main `64056e7d7`** (v0.2.42, 255 commits; 2026-12-25): branch `nano/ncx-fast` (`999751014`, 14 commits,
+    force-pushed to `origin` with the user's OK; the old `49a14c527` is the local branch `nano/ncx-fast-pre1224`), worktree `nano-builds/wt-ncxfast-1224`, build `nano-builds/build-ncxfast-1224` (`-DNC_HIP_ARCH=gfx1101`; the `hip/` project ignores
+    `CMAKE_HIP_ARCHITECTURES` and then builds ten architectures, over 10 minutes instead of 71 s). `strata.service` runs it since 2026-12-25.
+    - **No speed was lost.** Same prompts and settings (MXQ8, `--ctx 1048576`), old against rebased, prefill / decode tok/s: 10 prompts T 0 1,886 / 92.1
+      against 1,931 / 99.9; 9 prompts T 1 1,879 / 81.5 against 1,858 / 88.2; 124K tokens 1,899 / 99.1 against 1,901 / 109.0; 493K tokens 1,483 / 83.7
+      against 1,478 / 82.3; 8 follow-up turns 17.1 against 17.3 s. Two alternating prefill runs of 18 prompts: within 0.3 % from 1K tokens, 1 % at 600.
+      One run each otherwise; the generated texts differ, so decode is "no slower", not a gain (time per verify step 26.8 against 26.4 ms and 25.5 against
+      24.7 ms). Scripts and logs: `ncxfast-bench/ab.sh`, `cyc.py`, `chat_e2e.sh`, `hh-r-*.err`.
+    - **Same numbers.** Scoring with `NCX_PP_CPU=0`: 8,188 positions byte-identical (prompts sha256 `a9d82bb6`); 2,785 positions (`f4f7c9f1`) identical in 9 of
+      10 prompts. The 8-token prompt runs as a decode step, whose missing experts go to the CPU, and the rebased build gets 2,989 instead of 2,991 slots;
+      with `NCX_CPU_EXPERTS=0` all ten are identical. KL / top-1 0.0029 / 98.1 % and 0.0027 / 97.1 % for both.
+    - **Replaced by upstream's version:** the CPU expert timing (#10876), sampled drafting (#11111; ours only turns it on for RDNA3, `acfg.spec_sampled`), the
+      host sampler (now a GPU filter), the KV growth check (`KvArena::bytes_needed`). New: serve keeps a checkpoint in front of trailing thinking tokens.
+    - **Checks** (`nano-builds/check-1224`): `nc_unit_test` (needed a one-line build fix, upstream's HIP project did not compile it), `ncx_cpu_expert_test` and
+      `vmmtest` pass; `tools/check` has no failure that clean `64056e7d7` or the earlier base does not have; py-serve shard 2/2 still hangs to its limit.
+      Not run: CUDA, Metal, py-optional. pi fixed a small bug through `strata.service` on
+      this build. Not checked: the per-tap gates, the factory.
