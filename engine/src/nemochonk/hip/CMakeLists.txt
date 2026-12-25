@@ -86,6 +86,7 @@ if(WIN32)
   target_link_libraries(strata-nemochonk PRIVATE ws2_32)
 endif()
 
+set_source_files_properties(${_nc_dir}/nc_unit_test.cpp PROPERTIES LANGUAGE HIP)  # it includes ncx_iq_codec.cuh (device code), as in the main CMakeLists.txt
 add_executable(nc_unit_test ${_nc_dir}/nc_unit_test.cpp)
 target_link_libraries(nc_unit_test PRIVATE nemochonk_core)
 
