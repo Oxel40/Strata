@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 """NemoChonk teacher-forced quality against the original weights, for `ncx golden --teacher-dir`.
 
-The reference is terminal/ref/nemochonk_ref.py on the official BF16 + MXFP4 safetensors (CPU, fp32). It writes, per
-prompt position, the next token's log-probability and its 64 most likely tokens. This tool turns that
+The reference is engine/tests/nemochonk/nemochonk_fp32_ref.py on the official BF16 + MXFP4 safetensors (CPU, fp32).
+It writes, per prompt position, the next token's log-probability and its 64 most likely tokens. This tool turns that
 into ncx's teacher files, turns ncx's `golden` output back into the same table, and compares the two with
 quant_quality.py (top-1 agreement, mean / p99 KL over the reference's top 64, perplexity).
 
-    python tools/nc_golden.py ids --tekken MODEL/tekken.json --out set.nc.ids.json [--seg-tokens 1000]
-        BOS + the plain-text encoding of each segment of data/quant_quality/v1, cut to --seg-tokens (mistral_common).
-    python ref/nemochonk_ref.py --model MODEL --ids set.nc.ids.json --out REF.tsv
+    python terminal/tools/nc_golden.py ids --tekken MODEL/tekken.json --out set.nc.ids.json [--seg-tokens 1000]
+        BOS + the plain-text encoding of each segment of terminal/data/quant_quality/v1, cut to --seg-tokens.
+    python engine/tests/nemochonk/nemochonk_fp32_ref.py --model MODEL --ids set.nc.ids.json --out REF.tsv
         (REF.tsv.seg.json is written beside it)
-    python tools/nc_golden.py teacher REF.tsv set.nc.ids.json TEACHER_DIR
+    python terminal/tools/nc_golden.py teacher REF.tsv set.nc.ids.json TEACHER_DIR
         TEACHER_DIR/prompts.json and one <segment>.tids.bin per segment: int32 n, n token ids, n x 64 teacher ids
         (the reference's top 64 at each position; the next token takes the last slot when it is not among them, and
         <segment>.dropped.json records the token it replaced).
     strata-nemochonk golden --model PACK --prompts TEACHER_DIR/prompts.json --teacher-dir TEACHER_DIR --out GOLDEN_DIR
-    python tools/nc_golden.py score GOLDEN_DIR TEACHER_DIR RUN.tsv
+    python terminal/tools/nc_golden.py score GOLDEN_DIR TEACHER_DIR RUN.tsv
         ncx's log-probabilities at the teacher ids, in quant_quality.py's RUN.tsv format (+ RUN.tsv.seg.json).
-    python tools/quant_quality.py compare REF.tsv RUN.tsv
+    python terminal/tools/quant_quality.py compare REF.tsv RUN.tsv
 
 KL is over the reference's top 64 (as quant_quality.py does for every engine), not the full vocabulary. Where the next
 token is not among the reference's top 64 it takes the 64th slot of the teacher ids (ncx returns logits only at the
@@ -28,26 +28,27 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import struct
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import nemochonk_tokenizer as NT  # noqa: E402
 import quant_quality as QQ  # noqa: E402
 
-BOS = 1
 TOPK = 64
 REC = 4 * (1 + 3 * TOPK)  # golden record: lse, top-64 ids, top-64 logits, logits at the teacher ids
 
 
 def cmd_ids(a) -> int:
-    from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
-    raw = MistralTokenizer.from_file(a.tekken).instruct_tokenizer.tokenizer
+    import strata_tokenizer as ST  # needs `regex`, which the other steps do not
+    tok = ST.Tokenizer(*NT.tekken_tables(pathlib.Path(a.tekken)), NT.PRE)
     segs = []
     for name in QQ.SEGMENTS:
         text = (pathlib.Path(a.set) / f"{name}.txt").read_text(encoding="utf-8")
-        ids = [BOS] + list(raw.encode(text, bos=False, eos=False))
+        ids = [NT.BOS_ID] + tok.encode(text)
         if len(ids) < a.seg_tokens:
             raise SystemExit(f"{name}: only {len(ids)} tokens (< {a.seg_tokens})")
         segs.append({"name": name, "ids": ids[:a.seg_tokens]})
@@ -57,20 +58,8 @@ def cmd_ids(a) -> int:
     return 0
 
 
-def read_ref_rows(ref: str) -> dict:
-    rows = open(ref).read().splitlines()
-    out = {}
-    for s in json.load(open(ref + ".seg.json"))["segments"]:
-        d = {}
-        for line in rows[s["first_line"]:s["end_line"]]:
-            f = line.split("\t")
-            d[int(f[0])] = (int(f[1]), [int(z.split(":")[0]) for z in f[8:8 + TOPK]])
-        out[s["name"]] = d
-    return out
-
-
 def cmd_teacher(a) -> int:
-    ref = read_ref_rows(a.ref)
+    ref = QQ.read_run(a.ref)
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     prompts = []
@@ -80,13 +69,15 @@ def cmd_teacher(a) -> int:
         if rows is None:
             raise SystemExit(f"{a.ref} has no segment {name}")
         n = len(ids)
+        missing = sorted(set(range(n - 1)) - set(rows))
+        if missing:
+            raise SystemExit(f"{name}: {a.ref} lacks {len(missing)} of {n - 1} positions (the first: {missing[0]})")
         teach = [[0] * TOPK for _ in range(n)]
         dropped = {}  # position -> the reference's 64th token, where the next token took its slot
-        for p, (tgt, top) in rows.items():
+        for p, (tgt, _, _, pairs) in rows.items():
+            top = [i for i, _ in pairs]
             if p + 1 >= n or ids[p + 1] != tgt:
                 raise SystemExit(f"{name} pos {p}: reference target {tgt} is not the set's next token (not the same text)")
-            if len(top) != TOPK:
-                raise SystemExit(f"{name} pos {p}: {len(top)} reference tokens, need {TOPK}")
             if tgt not in top:
                 dropped[p] = top[TOPK - 1]
                 top = top[:TOPK - 1] + [tgt]
@@ -101,6 +92,16 @@ def cmd_teacher(a) -> int:
     json.dump(prompts, open(out / "prompts.json", "w"))
     print(f"{out}: {len(prompts)} teacher files")
     return 0
+
+
+def eos_fields(lt: float, tgt: int, logp: dict) -> tuple[float, float]:
+    """RUN.tsv's fields 7 and 8: logp(</s>), and logp(target) with </s> left out of the distribution.
+
+    ncx returns only its own top 64 and the teacher ids. When </s> is in neither, its log-prob is unknown (and small):
+    -1e30, what strata-dsv41 --score writes for a model without an end token, and field 8 is then logp(target).
+    """
+    le = logp.get(NT.EOS_ID, -1e30)
+    return le, lt if tgt == NT.EOS_ID else lt - math.log1p(-min(math.exp(le), 1 - 1e-15))
 
 
 def cmd_score(a) -> int:
@@ -129,13 +130,14 @@ def cmd_score(a) -> int:
                 tgt = ids[q + 1]
                 lp_t = tat[tch.index(tgt)] - lse
                 vals = list(tat)
+                le, lt_ne = eos_fields(lp_t, tgt, {i: v - lse for i, v in zip((*tids, *tch), (*tvals, *tat))})
                 d = dropped.get(q)
                 if d is not None and d in tids:
                     # the next token took the reference's 64th slot: put that token back from ncx's own top 64, so the
                     # KL is over the reference's 64 tokens (the next token's log-prob is in field 3 either way)
                     tch[TOPK - 1], vals[TOPK - 1] = d, tvals[tids.index(d)]
                 pairs = "\t".join(f"{i}:{v - lse:.6f}" for i, v in zip(tch, vals))
-                fo.write(f"{q}\t{tgt}\t{lp_t:.6f}\t{am}\t{lp_am:.6f}\t{int(am == tgt)}\t{lp_t:.6f}\t{lp_t:.6f}\t{pairs}\n")
+                fo.write(f"{q}\t{tgt}\t{lp_t:.6f}\t{am}\t{lp_am:.6f}\t{int(am == tgt)}\t{le:.6f}\t{lt_ne:.6f}\t{pairs}\n")
                 line += 1
             segs.append({"name": name, "first_line": first, "end_line": line})
     json.dump({"segments": segs}, open(a.out + ".seg.json", "w"))

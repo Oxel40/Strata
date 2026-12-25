@@ -27,7 +27,7 @@ def make_case(d: Path):
     rng = random.Random(7)
     segs, rows, seginfo, lps = [], [], [], {}
     for name in ("code", "docs"):
-        ids = [G.BOS] + [rng.randrange(10, V) for _ in range(N - 1)]
+        ids = [G.NT.BOS_ID] + [rng.randrange(10, V) for _ in range(N - 1)]
         segs.append({"name": name, "ids": ids})
         first = len(rows)
         lps[name] = []
@@ -101,6 +101,27 @@ class RoundTrip(unittest.TestCase):
             (d / "set.json").write_text(json.dumps(s))
             with self.assertRaises(SystemExit):
                 G.main(["teacher", str(d / "ref.tsv"), str(d / "set.json"), str(d / "teacher")])
+
+    def test_a_reference_with_missing_positions_is_refused(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            make_case(d)
+            info = json.loads((d / "ref.tsv.seg.json").read_text())
+            info["segments"][0]["end_line"] -= 5
+            (d / "ref.tsv.seg.json").write_text(json.dumps(info))
+            with self.assertRaisesRegex(SystemExit, "lacks 5 of 39 positions .the first: 34"):
+                G.main(["teacher", str(d / "ref.tsv"), str(d / "set.json"), str(d / "teacher")])
+
+
+class EosFields(unittest.TestCase):
+    def test_the_end_token_is_left_out_of_the_target(self):
+        le, lt = G.eos_fields(math.log(0.3), 7, {G.NT.EOS_ID: math.log(0.4)})
+        self.assertAlmostEqual(math.exp(le), 0.4)
+        self.assertAlmostEqual(math.exp(lt), 0.5)      # 0.3 / (1 - 0.4)
+
+    def test_the_end_token_as_the_target_and_an_unknown_one(self):
+        self.assertEqual(G.eos_fields(-1.5, G.NT.EOS_ID, {G.NT.EOS_ID: -1.5}), (-1.5, -1.5))
+        self.assertEqual(G.eos_fields(-1.5, 7, {}), (-1e30, -1.5))
 
 
 if __name__ == "__main__":
