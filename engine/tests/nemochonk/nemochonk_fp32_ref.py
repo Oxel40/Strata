@@ -1,4 +1,6 @@
-"""ref/nemochonk_ref.py - fp32 CPU reference for Mistral 5 NemoChonk (Nano-95B-A7B), for tools/nc_golden.py.
+"""nemochonk_fp32_ref.py - fp32 CPU reference for Mistral 5 NemoChonk (Nano-95B-A7B), for terminal/tools/nc_golden.py.
+
+It runs the real checkpoint. nemochonk_pyref.py beside it is something else: a tiny made-up model for the unit tests.
 
 Written from Mistral's vLLM model code (github.com/mistral/Mistral5-NemoChonk-Preview @ 16916ca8d,
 vllm/models/mistral/mistral_large5/nvidia: model.py, wide_residual.py, gdp.py, gdp_log_decay.py, moe.py, mlp.py,
@@ -6,9 +8,9 @@ sparse_mqa.py, indexer.py; vllm/models/mistral/common/layer_pattern.py; vllm/tra
 not from the Strata engine. It reads the consolidated safetensors + params.json directly (no `safetensors`
 package) and loads weights lazily: one tensor at a time, routed experts only when a token selects them.
 
-    python ref/nemochonk_ref.py --model DIR --ids set.nc.ids.json --out REF.tsv
+    python engine/tests/nemochonk/nemochonk_fp32_ref.py --model DIR --ids set.nc.ids.json --out REF.tsv
 
-Per position it writes the next token's log-probability and the 64 most likely tokens, in tools/quant_quality.py's
+Per position it writes the next token's log-probability and the 64 most likely tokens, in terminal/tools/quant_quality.py's
 RUN.tsv format (+ REF.tsv.seg.json).
 
 Numerics:
@@ -385,19 +387,22 @@ class NemoChonkRef:
 
 
 SCORE_TOPK = 64
+EOS = 2
 
 
 def score_rows(logits: torch.Tensor, tokens: list[int], f) -> int:
     """Per prompt position p < T-1: the next token's log-probability and the 64 most likely tokens, in
-    terminal/tools/quant_quality.py's RUN.tsv format Returns the line count."""
+    terminal/tools/quant_quality.py's RUN.tsv format. Returns the line count."""
     lp = torch.log_softmax(logits.double(), dim=-1)
     n = 0
     for pos in range(len(tokens) - 1):
         row, tgt = lp[pos], tokens[pos + 1]
         top = torch.topk(row, SCORE_TOPK)
         am = int(top.indices[0])
-        f.write(f"{pos}\t{tgt}\t{float(row[tgt]):.6f}\t{am}\t{float(top.values[0]):.6f}\t{int(am == tgt)}\t"
-                f"{float(row[2]):.6f}\t{float(row[tgt]):.6f}\t" +
+        lt, le = float(row[tgt]), float(row[EOS])
+        lt_ne = lt if tgt == EOS else lt - math.log1p(-min(math.exp(le), 1 - 1e-15))   # with </s> left out
+        f.write(f"{pos}\t{tgt}\t{lt:.6f}\t{am}\t{float(top.values[0]):.6f}\t{int(am == tgt)}\t"
+                f"{le:.6f}\t{lt_ne:.6f}\t" +
                 "\t".join(f"{int(i)}:{float(v):.6f}" for i, v in zip(top.indices, top.values)) + "\n")
         n += 1
     return n
