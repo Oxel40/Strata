@@ -19,6 +19,12 @@ quant_quality.py (top-1 agreement, mean / p99 KL over the reference's top 64, pe
         ncx's log-probabilities at the teacher ids, in quant_quality.py's RUN.tsv format (+ RUN.tsv.seg.json).
     python terminal/tools/quant_quality.py compare REF.tsv RUN.tsv
 
+To judge a change, run `golden` and `score` twice on the unchanged build and once on the changed one. The two unchanged
+runs against each other show the run-to-run noise: a difference no larger than that says nothing about the change.
+
+    python terminal/tools/quant_quality.py compare REF.tsv BASE1.tsv BASE2.tsv CHANGED.tsv
+    python terminal/tools/quant_quality.py compare BASE1.tsv BASE2.tsv CHANGED.tsv
+
 KL is over the reference's top 64 (as quant_quality.py does for every engine), not the full vocabulary. Where the next
 token is not among the reference's top 64 it takes the 64th slot of the teacher ids (ncx returns logits only at the
 teacher ids), and `score` puts the reference's 64th token back from ncx's own top 64. Where ncx does not have that
