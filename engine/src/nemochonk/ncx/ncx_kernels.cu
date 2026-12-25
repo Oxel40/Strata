@@ -1345,6 +1345,12 @@ __global__ void k_scatter_rows(const float* __restrict__ src, const int* __restr
     if (r >= n) return;
     for (int j = threadIdx.x; j < 768; j += blockDim.x) y[(size_t)pidx[r] * 768 + j] = src[(size_t)r * 768 + j];
 }
+// act_relu2 of the n floats whose bits start at x0 (the table of the CPU experts' GPU-exact mode)
+__global__ void k_act_table(uint32_t x0, int n, float clamp_scale, float* __restrict__ out) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) out[i] = act_relu2(__uint_as_float(x0 + (uint32_t)i), clamp_scale);
+}
+void launch_act_table(uint32_t x0, int n, float clamp_scale, float* out, cudaStream_t st) { k_act_table<<<(n + 255) / 256, 256, 0, st>>>(x0, n, clamp_scale, out); }
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st) {
     if (n > 0) k_scatter_rows<<<n, 256, 0, st>>>(src, pidx, n, y);
 }

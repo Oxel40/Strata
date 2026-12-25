@@ -6,9 +6,10 @@
 //   a' = (flags&2 ? H a : a)               H = normalised 128-point Walsh-Hadamard per 128-block
 //   y  = W2 * a'                           W2 [768 x 4096], codec c2, at slab + w2off
 // Codecs: 7 = S2_E8P, 3 = S3_K, 9 = MXFP4 (others: 4 = S4_K, 6 = S6_K, 8 = S8_K via the scalar path).
-// Activations stay float (no int8 quantisation). Plain C++20, no CUDA, no pack headers.
+// Activations stay float unless int8 or the GPU-exact mode is on. Plain C++20, no CUDA, no pack headers.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace ncx {
@@ -49,6 +50,11 @@ public:
     // NCX_CPU_INT8=1 turns it on); force_isa() turns it off.
     bool set_int8(bool on);
     bool int8() const;
+    // GPU-exact mode: the outputs are bit-identical to the GPU's int8 expert kernels, so the text does not depend on where an expert is computed.
+    // gpu_act(x0, n, out) returns the GPU's activation for the n floats whose bits start at x0. False (mode off) when the CPU has no AVX-512
+    // VNNI + VBMI, or this GPU's activation is not the one the kernels copy. For the codecs S2_E8P, S3_K and MXFP4.
+    bool set_gpu_exact(const std::function<void(uint32_t x0, int n, float* out)>& gpu_act);
+    bool gpu_exact() const;
     // Jobs with the same slab pointer (several tokens routed to one expert, e.g. prefill or a speculative batch) are
     // grouped and run through multi-RHS kernels that decode each weight once (default on; env NCX_CPU_GROUP=0 off).
     // Not used in int8 mode.

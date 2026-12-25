@@ -116,6 +116,23 @@ inline void quant_act(const float* x, int n, const uint8_t* s3perm, int8_t* qn, 
         qsum[b >> 6] = (float)s;
     }
 }
+// ---- GPU-exact path (ncx_cpu_expert_exact.cpp): the arithmetic of the GPU's int8 expert kernels, bit for bit ----
+// 128 int8 activations in the order of the weight decoder, the correction of its weight offset per lane (8 weights), and their scale
+struct ExactBlk {
+    int8_t a[64], b[64];
+    int32_t bias[16];
+    float d;
+    float pad[15];
+};
+// The GPU's activation for the inputs from 10 (EXACT_X0 = its float bits) to 160 uses approximate hardware instructions: a table corrects ours.
+constexpr uint32_t EXACT_X0 = 0x41200000u, EXACT_N = 1u << 25;
+#if defined(NCX_CPUX_HAVE_X86)
+struct ExactFtz { unsigned saved; ExactFtz(); ~ExactFtz(); };  // flush denormals to zero while alive, as the GPU build does
+// mode as Post128Fn; tab: EXACT_N corrections (null: none)
+void exact_prep128(const float* h, int mode, int code, const int8_t* tab, ExactBlk* out);
+void exact_rows_dot(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const ExactBlk* const* xs, int M, float* const* outs);
+void exact_act16(const float* x, const int8_t* tab, float* out);
+#endif
 // int8 kernel: codes it does not handle fall back to the float kernel with x
 using RowsDotQFn = void (*)(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                             const float* x, const QAct& q, float* out);

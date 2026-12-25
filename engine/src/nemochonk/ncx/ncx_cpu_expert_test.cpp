@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
     int n_acc = 60, n_bench = 480, iters = 3, seed = 1;
     bool gpu = false, indep = false;
     int stress = 0;
-    bool lat_only = false, use_mmap = false;
+    bool lat_only = false, use_mmap = false, exact_only = false;
     std::vector<int> thr = {1, 8, 16};
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -170,6 +170,7 @@ int main(int argc, char** argv) {
         else if (a == "--indep") indep = true;
         else if (a == "--stress") stress = std::atoi(nx());
         else if (a == "--lat-only") lat_only = true;
+        else if (a == "--exact-only") exact_only = true;
         else if (a == "--mmap") use_mmap = true;
         else if (a == "--threads") {
             thr.clear();
@@ -409,6 +410,91 @@ int main(int argc, char** argv) {
         if (!ok) ++fails;
         cudaFree(d_slabs); cudaFree(d_tab); cudaFree(d_ids); cudaFree(d_z); cudaFree(d_e8p);
         cudaFree(sc.zp); cudaFree(sc.zh); cudaFree(sc.h); cudaFree(sc.a); cudaFree(sc.y);
+    }
+
+    // ---- GPU-exact mode: every output bit equal to the int8 GPU kernels, all experts x MT tokens ----
+    if (gpu) {
+        const int MT = 8, NP = NA * MT;
+        ncx::NcxCpuExpertPool pool(8, pk.e8p);
+        float* d_act = nullptr;
+        CK(cudaMalloc(&d_act, (size_t)4 << 20));
+        double a = now_s();
+        const bool on = pool.set_gpu_exact([&](uint32_t x0, int n, float* out) {
+            ncx::launch_act_table(x0, n, 16.0f, d_act, 0);
+            CK(cudaMemcpy(out, d_act, (size_t)n * 4, cudaMemcpyDeviceToHost));
+        });
+        std::printf("\n== GPU-exact mode: %s, table in %.0f ms ==\n", on ? "on" : "not available", 1e3 * (now_s() - a));
+        cudaFree(d_act);
+        if (on) {
+            // token t has latents of scale 0.02 .. 8, so that the activation meets small, usual and saturated inputs
+            std::vector<float> zt((size_t)MT * L);
+            for (int t = 0; t < MT; ++t) for (int i = 0; i < L; ++i) zt[(size_t)t * L + i] = bf16_round(nd(rng) * 0.02f * std::pow(400.0f, (float)t / (MT - 1)));
+            std::vector<__nv_bfloat16> zb((size_t)MT * L);
+            for (size_t i = 0; i < zb.size(); ++i) zb[i] = __float2bfloat16(zt[i]);
+            std::vector<ncx::ExpDesc> tab((size_t)NA);
+            std::vector<int> ids((size_t)NP);
+            uint8_t *d_slabs, *d_e8p; ncx::ExpDesc* d_tab; int* d_ids; __nv_bfloat16* d_z;
+            ncx::ExpertScratch sc;
+            CK(cudaMalloc(&d_slabs, (size_t)acc_bytes)); CK(cudaMalloc(&d_e8p, 2048)); CK(cudaMalloc(&d_tab, tab.size() * sizeof(ncx::ExpDesc)));
+            CK(cudaMalloc(&d_ids, ids.size() * 4)); CK(cudaMalloc(&d_z, zb.size() * 2));
+            CK(cudaMalloc(&sc.aq, (size_t)NP * 8192)); CK(cudaMalloc(&sc.as, (size_t)NP * 32 * 4)); CK(cudaMalloc(&sc.y, (size_t)NP * L * 4));
+            for (int j = 0; j < NA; ++j) {
+                const ncx::Expert& x = pk.experts[acc_ids[(size_t)j]];
+                tab[(size_t)j] = {d_slabs + (acc_ptr[(size_t)j] - acc_buf), x.w2off, x.c1, x.c2, eff_flags(x)};
+                for (int t = 0; t < MT; ++t) ids[(size_t)t * NA + j] = j;
+            }
+            CK(cudaMemcpy(d_slabs, acc_buf, (size_t)acc_bytes, cudaMemcpyHostToDevice)); CK(cudaMemcpy(d_e8p, pk.e8p, 2048, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_tab, tab.data(), tab.size() * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(d_z, zb.data(), zb.size() * 2, cudaMemcpyHostToDevice));
+            sc.z = d_z;
+            const int saved = ncx::g_expert_i8;
+            ncx::g_expert_i8 = 1;
+            ncx::launch_expert_pairs(d_tab, d_ids, nullptr, NP, NA, 16.0f, d_e8p, sc, 0);
+            ncx::g_expert_i8 = saved;
+            CK(cudaDeviceSynchronize());
+            std::vector<float> yg((size_t)NP * L), yc((size_t)NP * L, NAN);
+            CK(cudaMemcpy(yg.data(), sc.y, yg.size() * 4, cudaMemcpyDeviceToHost));
+            std::vector<ncx::NcxCpuExpertJob> jobs((size_t)NP);
+            for (int p = 0; p < NP; ++p) {
+                const int j = p % NA;
+                const ncx::Expert& x = pk.experts[acc_ids[(size_t)j]];
+                jobs[(size_t)p] = {acc_ptr[(size_t)j], x.w2off, x.c1, x.c2, eff_flags(x), zt.data() + (size_t)(p / NA) * L, nullptr, yc.data() + (size_t)p * L};
+            }
+            for (int grp = 0; grp < 2; ++grp) {
+                pool.set_grouping(grp != 0);
+                std::fill(yc.begin(), yc.end(), NAN);
+                if (grp) pool.run(jobs.data(), NP);
+                else for (int p = 0; p < NP; p += 3) pool.run(jobs.data() + p, std::min(3, NP - p));
+                std::map<std::string, std::pair<size_t, size_t>> by;
+                size_t bad = 0, zero = 0;
+                for (int p = 0; p < NP; ++p) {
+                    const ncx::NcxCpuExpertJob& jb = jobs[(size_t)p];
+                    auto& c = by[pair_name(jb.c1, jb.c2) + (jb.flags & 1 ? " r1" : "") + (jb.flags & 2 ? " r2" : "")];
+                    for (int i = 0; i < L; ++i) {
+                        const size_t k = (size_t)p * L + (size_t)i;
+                        const bool df = std::memcmp(&yg[k], &yc[k], 4) != 0;
+                        c.first += df; ++c.second; bad += df; zero += yg[k] == 0.f;
+                    }
+                }
+                for (auto& kv : by) std::printf("grouping=%d %-16s %8zu of %8zu floats differ\n", grp, kv.first.c_str(), kv.second.first, kv.second.second);
+                std::printf("grouping=%d ALL: %zu of %zu differ (%zu are zero)  %s\n", grp, bad, yg.size(), zero, bad ? "FAIL" : "PASS");
+                if (bad) ++fails;
+            }
+            // speed on the bench set, runs of 3 experts as in decode, against the float kernels
+            std::vector<float> zb3((size_t)bench_ids.size() * L), yb3(zb3.size());
+            for (auto& v : zb3) v = bf16_round(nd(rng));
+            auto bj = make_jobs(bench_ids, bench_ptr, zb3.data(), L, yb3.data());
+            ncx::NcxCpuExpertPool pf(8, pk.e8p);
+            for (int rep = 0; rep < 2; ++rep)
+                for (ncx::NcxCpuExpertPool* q : {&pool, &pf}) {
+                    const int runs = (int)bj.size() / 3;
+                    const double b = now_s();
+                    for (int r = 0; r < runs; ++r) q->run(bj.data() + (size_t)r * 3, 3);
+                    std::printf("3 experts per run, 8 threads, %-9s %.0f us\n", q == &pool ? "GPU-exact" : "float", 1e6 * (now_s() - b) / runs);
+                }
+            cudaFree(d_slabs); cudaFree(d_e8p); cudaFree(d_tab); cudaFree(d_ids); cudaFree(d_z); cudaFree(sc.aq); cudaFree(sc.as); cudaFree(sc.y);
+        }
+        if (exact_only) { std::printf("\nRESULT: %s\n", fails ? "FAIL" : "PASS"); return fails ? 1 : 0; }
     }
 
     // ---- multi-token: 8 tokens through each of 6 experts (one per codec pair), jobs in token-major order ----
