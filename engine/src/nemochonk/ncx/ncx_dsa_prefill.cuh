@@ -1061,6 +1061,24 @@ static void launch_topk_det_fast_impl(const float* scores, int stride, int32_t* 
     k_topk_det_fast<<<T, 256, 0, st>>>(scores, stride, topk_out, pos_start, topk);
 }
 
+#if defined(STRATA_USE_HIP)
+#include "ncx_mqa_gfx11.cuh"
+#endif
+
+// 8-bit K/V cache (NcKvType::Q8_0 rows); false = the caller uses nc_mqa_attention
+static bool launch_mqa_prefill_q8_impl(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                       int pos_start, int T, int n_heads, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    if (T <= 8 || n_heads != 16 || !mqa_g11_on()) return false;
+    if (sparse_idx) k_g11_mqa<true><<<T, 256, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start);
+    else k_g11_mqa<false><<<T, 256, 0, st>>>(q, k_cache, v_cache, nullptr, 0, out, pos_start);
+    return true;
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out; (void)pos_start; (void)T; (void)n_heads; (void)st;
+    return false;
+#endif
+}
+
 static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                               const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                               int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
