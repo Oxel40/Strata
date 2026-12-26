@@ -1050,6 +1050,15 @@ static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, cons
     }
 #else
     (void)sm_ver;
+    if (T < 16 && pos_start >= 65536 && idx_dim == 128 && idx_heads <= 4 && idx_g11_on()) {  // decode and verify windows: up to 4 rows per pass over the keys
+        const int max_kv = pos_start + T, n_it = std::max(1, std::min(32, max_kv / (8 * 4096))), gx = (max_kv + 8 * n_it - 1) / (8 * n_it);
+        const float ws = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+        if (T == 1) k_g11_idx_scores_dec<1><<<dim3(gx, 1), 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, ws, n_it);
+        else if (T == 2) k_g11_idx_scores_dec<2><<<dim3(gx, 1), 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, ws, n_it);
+        else if (T == 3) k_g11_idx_scores_dec<3><<<dim3(gx, 1), 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, ws, n_it);
+        else k_g11_idx_scores_dec<4><<<dim3(gx, (T + 3) / 4), 128, 0, st>>>(q_idx, w_idx, idx_k_cache, scores, pos_start, T, max_kv, idx_heads, ws, n_it);
+        return true;
+    }
     if (dsa_hip_arch_gen() >= 11 && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
         const int max_kv = pos_start + T;
         const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));

@@ -7,6 +7,7 @@
 // 8-bit K/V rows (272 bytes: 8 blocks of [fp16 scale | 32 int8]): the int8 values are exact in BF16, the K scale is applied to each block's partial score and
 // the V scale to the probabilities, so nothing is rounded beyond what the cache itself did.
 // NCX_MQA_G11=0 selects nc_mqa_attention.
+// At the end: the DSA indexer scores of decode steps and verify windows at long context (NCX_IDX_G11=0 selects k_dsa_indexer_scores_vec).
 // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
 #pragma once
 
@@ -211,4 +212,99 @@ static bool g11_device() {
     return cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx11", 5) == 0;
 }
 static bool g11_env(const char* name) { const char* e = std::getenv(name); return (!e || std::atoi(e) != 0) && g11_device(); }
+static bool idx_g11_on() { static const bool on = g11_env("NCX_IDX_G11"); return on; }
 static bool mqa_g11_on() { static const bool on = g11_env("NCX_MQA_G11"); return on; }
+
+// v summed over each 16-lane row of a wave: the additions of __shfl_xor_sync(v, 8 / 4 / 2 / 1) in the same order, as DPP moves
+__device__ __forceinline__ float2 g11_bf2(uint32_t v) { return make_float2(__uint_as_float(v << 16), __uint_as_float(v & 0xffff0000u)); }
+template <int OFF>
+__device__ __forceinline__ float g11_xor_row(float v) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(v), 0x160 | OFF, 0xf, 0xf, false));
+#else
+    return v;
+#endif
+}
+__device__ __forceinline__ float g11_row16_sum(float v) {
+    v += g11_xor_row<8>(v);
+    v += g11_xor_row<4>(v);
+    v += g11_xor_row<2>(v);
+    v += g11_xor_row<1>(v);
+    return v;
+}
+
+// The decode scorer for 1..15 query rows (decode, MTP verify): each block walks n_it groups of 8 keys for up to TR
+// rows, with the rows' queries in registers, so a key is read once per TR rows and the queries once per block (with
+// 8 keys per block the query loads cost more than the keys). Per row and key the arithmetic is
+// k_dsa_indexer_scores_vec's (nc_kernels.cu), in the same order, so the scores are bit-identical. idx_heads <= 4 (Nano: 4).
+template <int TR>
+__global__ void __launch_bounds__(128, 4)
+k_g11_idx_scores_dec(const __nv_bfloat16* __restrict__ q_idx,
+                         const __nv_bfloat16* __restrict__ w_idx,
+                         const __nv_bfloat16* __restrict__ idx_k_cache,
+                         float* __restrict__ scores,
+                         int pos_start, int T, int score_stride, int idx_heads, float w_scale, int n_it) {
+    const int t0 = blockIdx.y * TR;
+    const int tn = min(TR, T - t0);
+    const int tid = threadIdx.x;
+    const int hw = tid >> 4;     // 0..7 (8 keys per step)
+    const int slane = tid & 15;  // 0..15 (16 lanes x 8 BF16s = 128 dims)
+
+    float qr[TR][4][8];
+    float wr[TR][4];
+    #pragma unroll
+    for (int tt = 0; tt < TR; ++tt) {
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const bool use = tt < tn && h < idx_heads;
+            const uint4 qb = use ? __ldg(reinterpret_cast<const uint4*>(q_idx + ((int64_t)(t0 + tt) * idx_heads + h) * 128) + slane)
+                                 : make_uint4(0u, 0u, 0u, 0u);
+            const float2 q01 = g11_bf2(qb.x);
+            const float2 q23 = g11_bf2(qb.y);
+            const float2 q45 = g11_bf2(qb.z);
+            const float2 q67 = g11_bf2(qb.w);
+            qr[tt][h][0] = q01.x; qr[tt][h][1] = q01.y; qr[tt][h][2] = q23.x; qr[tt][h][3] = q23.y;
+            qr[tt][h][4] = q45.x; qr[tt][h][5] = q45.y; qr[tt][h][6] = q67.x; qr[tt][h][7] = q67.y;
+            wr[tt][h] = use ? __bfloat162float(w_idx[(int64_t)(t0 + tt) * idx_heads + h]) * w_scale : 0.0f;
+        }
+    }
+
+    const int q_pos0 = pos_start + t0;
+    const int j_end = q_pos0 + tn;   // keys [0, j_end) are read
+    int j = blockIdx.x * n_it * 8 + hw;
+    uint4 kb = (j < j_end) ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)j * 128) + slane)
+                           : make_uint4(0u, 0u, 0u, 0u);
+    for (int it = 0; it < n_it; ++it, j += 8) {
+        if (j - hw >= j_end) break;
+        const int jn = j + 8;
+        const uint4 kn = (it + 1 < n_it && jn < j_end)
+            ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)jn * 128) + slane)
+            : make_uint4(0u, 0u, 0u, 0u);
+        const float2 k01 = g11_bf2(kb.x);
+        const float2 k23 = g11_bf2(kb.y);
+        const float2 k45 = g11_bf2(kb.z);
+        const float2 k67 = g11_bf2(kb.w);
+        #pragma unroll
+        for (int tt = 0; tt < TR; ++tt) {
+            if (tt >= tn) break;
+            float total = 0.0f;
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                if (h >= idx_heads) break;
+                const float* q = qr[tt][h];
+                float dot = q[0] * k01.x + q[1] * k01.y
+                          + q[2] * k23.x + q[3] * k23.y
+                          + q[4] * k45.x + q[5] * k45.y
+                          + q[6] * k67.x + q[7] * k67.y;
+                dot = g11_row16_sum(dot);
+                if (slane == 0) {
+                    total = fmaf(wr[tt][h], fmaxf(0.0f, dot), total);
+                }
+            }
+            if (j <= q_pos0 + tt && slane == 0) {
+                scores[(int64_t)(t0 + tt) * score_stride + j] = total;
+            }
+        }
+        kb = kn;
+    }
+}
