@@ -615,18 +615,6 @@ struct Engine {
     std::vector<void*> pp_saved;
     struct PPEvict { int slot; int g; uint64_t last; };
     std::vector<PPEvict> pp_ev;
-    // Router choices of the prefill, per expert, weighted by recency: they pick the experts that go back into the borrowed slots (pp_place_by_heat)
-    static constexpr int PP_IDS_WIN = 4096;  // tokens per super-batch that are copied to the host
-    int32_t* h_pp_ids = nullptr;             // pinned, [MoE layers][PP_IDS_WIN][TOPK]
-    cudaEvent_t ev_pp_ids = nullptr;
-    int pp_ids_n = 0;                        // tokens of the last super-batch not counted yet
-    std::vector<float> pp_heat;
-    double pp_heat_w = 0;
-    void pp_ids_absorb();
-    void pp_heat_add(const int32_t* ids, int moe_layer, int n);
-    void pp_heat_age(int n);
-    std::vector<float> pp_row_w;
-    void pp_place_by_heat(std::vector<int>& gs, std::vector<int>& slots, double prefill_s);
     uint8_t* pp_arena = nullptr;
     double pp_t_begin = 0, pp_t_end = 0;
     size_t pp_arena_bytes = 0;
@@ -3570,14 +3558,6 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
     pp_ev.clear();
-    if (!h_pp_ids && !(std::getenv("NCX_PP_HEAT") && std::atoi(std::getenv("NCX_PP_HEAT")) == 0)) {
-        const size_t layers = pack.experts.size() / NEXP;
-        if (cudaMallocHost(&h_pp_ids, layers * PP_IDS_WIN * TOPK * 4) == cudaSuccess) CK(cudaEventCreateWithFlags(&ev_pp_ids, cudaEventDisableTiming));
-        else { h_pp_ids = nullptr; (void)cudaGetLastError(); }
-    }
-    pp_heat.assign(pack.experts.size(), 0.f);
-    pp_heat_w = 0;
-    pp_ids_n = 0;
     for (int s = k; s < tier.nhot_active; ++s) {
         const int g = tier.slot_g[(size_t)s];
         if (g >= 0) { pp_ev.push_back({s, g, tier.last[(size_t)s]}); tier.res[(size_t)g] = -1; tier.slot_g[(size_t)s] = -1; }
@@ -3710,97 +3690,6 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
 }
 
 // give the slots back: untouched lent slots are reused directly (zero PCIe copy!); clobbered ones are batch-restored
-// Count the router choices of the last super-batch. A token's weight halves every NCX_PP_HEAT_HL tokens (default 1024).
-void Engine::pp_ids_absorb() {
-    if (pp_ids_n <= 0) return;
-    CK(cudaEventSynchronize(ev_pp_ids));
-    const int n = pp_ids_n;
-    pp_ids_n = 0;
-    pp_heat_age(n);
-    const int layers = (int)(pp_heat.size() / NEXP);
-    for (int m = 0; m < layers; ++m) pp_heat_add(h_pp_ids + (size_t)m * PP_IDS_WIN * TOPK, m, n);
-}
-
-// n new tokens: the older counts fade, pp_row_w = the weights of the new ones
-void Engine::pp_heat_age(int n) {
-    static const double hl = std::getenv("NCX_PP_HEAT_HL") ? std::max(1.0, std::atof(std::getenv("NCX_PP_HEAT_HL"))) : 1024.0;
-    const float old = (float)std::exp2(-(double)n / hl);
-    for (float& h : pp_heat) h *= old;
-    pp_heat_w *= old;
-    pp_row_w.resize((size_t)n);
-    for (int t = 0; t < n; ++t) { pp_row_w[(size_t)t] = (float)std::exp2(-(double)(n - 1 - t) / hl); pp_heat_w += pp_row_w[(size_t)t]; }
-}
-void Engine::pp_heat_add(const int32_t* ids, int moe_layer, int n) {
-    float* ph = pp_heat.data() + (size_t)moe_layer * NEXP;
-    for (int t = 0; t < n; ++t)
-        for (int k = 0; k < TOPK; ++k) { const int e = ids[(size_t)t * TOPK + k]; if (e >= 0 && e < NEXP) ph[e] += pp_row_w[(size_t)t]; }
-}
-
-// The slots borrowed by the prefill have to be written again anyway: put the experts the prompt used most into them (on entry gs / slots hold the previous
-// owners). NCX_PP_HEAT_SWAP=x also exchanges the coldest other slots against hotter experts, for up to x of the prefill time in copies; off by default: on
-// 8K-16K prompts with 200 generated tokens the better hit rate (0.786 vs 0.779) did not pay for the copies.
-// The decode heat starts from the same counts, on the scale it settles at (64-row windows, decay 0.75).
-void Engine::pp_place_by_heat(std::vector<int>& gs, std::vector<int>& slots, double prefill_s) {
-    for (size_t i = 0; i < tier.heat.size(); ++i) tier.heat[i] = 0.25f * std::min(2.0f, std::max(0.05f, pack.experts[i].p_hit * 25.0f)) + (float)(192.0 * pp_heat[i] / pp_heat_w);
-    std::fill(pp_heat.begin(), pp_heat.end(), 0.f);
-    pp_heat_w = 0;
-    heat_rows = 0;
-    std::fill(tier.miss_heat.begin(), tier.miss_heat.end(), 0);
-    auto dens = [&](int g) { return (double)tier.heat[(size_t)g] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)g].bytes); };
-    std::multimap<uint32_t, int> open;  // capacity -> borrowed slot
-    for (size_t i = 0; i < gs.size(); ++i) {
-        tier.res[(size_t)gs[i]] = -1;
-        tier.slot_g[(size_t)slots[i]] = -1;
-        open.emplace(tier.slot_cap[(size_t)slots[i]], slots[i]);
-    }
-    std::vector<char> written((size_t)tier.nslots, 0);
-    gs.clear();
-    slots.clear();
-    std::vector<int> cand;
-    for (int g = 0; g < (int)tier.heat.size(); ++g) if (tier.res[(size_t)g] < 0 && (!peer || !peer_own1[(size_t)g])) cand.push_back(g);
-    std::sort(cand.begin(), cand.end(), [&](int a, int b) { const double da = dens(a), db = dens(b); return da != db ? da > db : a < b; });
-    auto put = [&](int g, int slot) {
-        tier.res[(size_t)g] = slot;
-        tier.slot_g[(size_t)slot] = g;
-        tier.last[(size_t)slot] = tier.clock;
-        written[(size_t)slot] = 1;
-        gs.push_back(g);
-        slots.push_back(slot);
-    };
-    for (int g : cand) {
-        if (open.empty()) break;
-        auto it = open.lower_bound(pack.experts[(size_t)g].bytes);
-        if (it == open.end()) continue;
-        put(g, it->second);
-        open.erase(it);
-    }
-    static const double swap_frac = std::getenv("NCX_PP_HEAT_SWAP") ? std::atof(std::getenv("NCX_PP_HEAT_SWAP")) : 0.0;
-    double budget = swap_frac * prefill_s * (link_gbs > 1.0 ? link_gbs : 12.0) * 1e9;
-    std::vector<std::pair<double, int>> cold;  // (heat density, slot) of the slots that were not borrowed
-    for (int s = 0; s < tier.nhot_active; ++s) if (!written[(size_t)s] && tier.slot_g[(size_t)s] >= 0) cold.push_back({dens(tier.slot_g[(size_t)s]), s});
-    std::sort(cold.begin(), cold.end());
-    std::vector<char> gone(cold.size(), 0);
-    size_t first = 0;
-    int swaps = 0;
-    for (int g : cand) {
-        if (tier.res[(size_t)g] >= 0) continue;
-        const uint32_t b = pack.experts[(size_t)g].bytes;
-        if (budget < b) break;
-        while (first < cold.size() && gone[first]) ++first;
-        if (first >= cold.size() || dens(g) < 1.25 * cold[first].first) break;
-        for (size_t i = first; i < cold.size() && dens(g) >= 1.25 * cold[i].first; ++i) {
-            if (gone[i] || tier.slot_cap[(size_t)cold[i].second] < b) continue;
-            gone[i] = 1;
-            tier.res[(size_t)tier.slot_g[(size_t)cold[i].second]] = -1;
-            put(g, cold[i].second);
-            budget -= b;
-            ++swaps;
-            break;
-        }
-    }
-    std::fprintf(stderr, "[pp-pool] hot slots by the prompt's router choices: %zu written, %d of them beyond the borrowed ones\n", gs.size(), swaps);
-}
-
 void Engine::pp_end() {
     if (!pp_on) return;
     const double t0 = now_s();
@@ -3857,8 +3746,6 @@ void Engine::pp_end() {
     }
     std::fill(tab_dirty.begin(), tab_dirty.end(), 1);
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
-    pp_ids_absorb();
-    if (pp_heat_w > 0) pp_place_by_heat(r_gs, r_slots, now_s() - pp_t_begin);
     if (!r_gs.empty()) fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), stc);
     tier.fetch_bytes = fb;
     CK(cudaEventRecord(ev_copy, stc));
@@ -4103,7 +3990,6 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         for (int ci = 0; ci < n_ck; ++ci) (*ckpt_blobs)[(size_t)ci].resize((size_t)n_gdp * gdp_lb);
     }
 
-    pp_ids_absorb();  // the previous super-batch's router choices, before the host buffer is written again
     // Step 0: embed all S chunks into d_lm_streams (synchronize before reusing pinned h_emb_raw on c > 0)
     for (int c = 0; c < S; ++c) {
         const int off = chunks[(size_t)c].off;
@@ -4195,12 +4081,6 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
-            if (h_pp_ids && c == S - 1) {
-                const int n = std::min(PP_IDS_WIN, M_tot);
-                CK(cudaMemcpyAsync(h_pp_ids + (size_t)l.moe_slot * PP_IDS_WIN * TOPK, d_lm_ids + (size_t)(M_tot - n) * TOPK, (size_t)n * TOPK * 4, cudaMemcpyDeviceToHost, st));
-                CK(cudaEventRecord(ev_pp_ids, st));
-                pp_ids_n = n;
-            }
             nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
@@ -4750,10 +4630,6 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (heat_rows >= 64) { for (float& h : tier.heat) h *= 0.75f; heat_rows = 0; }
         }
         for (int e : pp.touched) tier.heat[(size_t)(base_g + e)] += 1.0f;
-    }
-    if (!decode_like && pp_on && h_pp_ids) {  // the prompt's router choices for pp_place_by_heat
-        if (l.moe_slot == 0) pp_heat_age(T);
-        if (pp_row_w.size() == (size_t)T) pp_heat_add(h_ids, l.moe_slot, T);
     }
     std::vector<int> resident, missing, cpu_list;
     if (use_cpu && async_promo) {
