@@ -2877,7 +2877,7 @@ void Engine::setup_experts() {
         int thr = cpu_threads;
         if (thr < 0) {
             const unsigned hc = std::thread::hardware_concurrency();
-            thr = (hc >= 8) ? (int)std::min<unsigned>(16, std::max(4u, acfg.cpu_smt ? hc * 3 / 4 : hc / 2)) : 0;
+            thr = (hc >= 8) ? (int)std::min<unsigned>(16, std::max(4u, hc / 2)) : 0;
         }
         if (cpu_threads < 0 && thr == 0 && acfg.cpu_on_pool_frac > 0 && (double)tier.nslots < acfg.cpu_on_pool_frac * (double)total_experts) thr = (int)std::min<unsigned>(8, std::max(1u, std::thread::hardware_concurrency()));  // sp-fleet: Turing with a small pool
         const char* cpu_env = std::getenv("NCX_CPU_EXPERTS");

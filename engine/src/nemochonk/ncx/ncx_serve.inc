@@ -930,8 +930,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         }
         const int pp_main_end = (pre_tail > 0 ? pre_tail : n);
 #if defined(STRATA_USE_HIP)
-        // RDNA3: on, but pp_begin only makes super-batches where the CPU does not share the cold experts of a prompt chunk
-        static const bool serve_super_env = std::getenv("NCX_SERVE_SUPER") ? std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0 : e.arch.cls == ncx::ArchClass::RDNA3;
+        static const bool serve_super_env = std::getenv("NCX_SERVE_SUPER") && std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
 #else
         static const bool serve_super_env = !std::getenv("NCX_SERVE_SUPER") || std::atoi(std::getenv("NCX_SERVE_SUPER")) != 0;
 #endif
